@@ -276,3 +276,37 @@ desde a 2 · 7 e 8 no fim.
 **Observação de estabilidade (2026-11-24 ~15:30):** após restart da WSL com o **host Windows sob carga (CPU 62%, 1.8GB/15.7GB livres)**, o 9p degradou ~4× (abertura de arquivo: 31ms; stat: 10ms) — a regressão completa da Fase 2 ficou 9:20 (vs 2:34 limpa) com 3 falhas de timeout **ambientais** (`complexity` ×2 e `tool_timeout` ×1 — passam com a máquina ociosa; os 14 gates do adapter passam em qualquer condição). O `jarvis-frontend` (vite sobre 9p) só sobe com o host ocioso — a unit fica em `Restart=on-failure` e sobe sozinha quando a carga cair. **Ação estrutural recomendada (Fase 3): migrar o workspace para ext4** (`/home/nixos/JARBAS`) — mata a classe inteira de problemas 9p (performance + flakiness); pendência de acessar o checkout via `\\wsl.localhost` pelas ferramentas Windows.
 
 **Próximo passo: Fase 3** — AETHER RouterPolicy + circuit-breaker vs baseline (I3).
+
+## 12. Progresso da Fase 3 — ✅ CONCLUÍDA (2026-11-24)
+
+**Critério de aceite:** loop trace→nsgdb→EXP3→roteamento fechado; #1332 via executor — **ambos verdes**.
+
+**Gates:** `test_aether_engine.py` **11/11** · `test_nsgdb_adapter.py` 14/14 · `test_shell_exec.py` 23 passed (regressão zero) — **48 passed, 2 skipped** (Windows-only).
+
+**#1332 via executor ✅** — `ShellExecTool.execute()` não usa mais o fast path Rust (timeout, sanitização de env e exit code reais via `subprocess.run`); 3 testes antes pulados **reativados** (timeout, env-clearing, env-passthrough, truncation) + novo `test_rust_module_never_called`. Candidato direto a PR upstream.
+
+**Loop I3 fechado no organismo vivo ✅** — demonstração com o backend real (:8000):
+| Query | Rota | Tokens |
+|---|---|---|
+| "Qual é a capital do Brasil?" | **act** — memória certificada do AETHER | **0** |
+| "Qual é a capital da França?" | **act** — memória certificada | **0** |
+| "Escreva um haiku sobre o mar" | **abstain** → fallback LLM (baseline) | 494 |
+
+**Peças entregues:**
+- `engine/aether.py` — `AetherEngine` ("aether-local" no pool): act/cite → resposta certificada **zero token**; abstain/propose → fallback transparente à baseline (metadata `aether.fallback/reason` no trace → nsgdb); **circuit-breaker** (3 falhas → cooldown 60s; **2 ciclos vermelhos → kill-criteria**, substrato desativado até restart); `health()` sempre True (o engine É a política — excluir do pool por indisponibilidade deixaria `aether-local` inexistente no mapa e ValueError em toda query — mordido e corrigido)
+- `module/aether-service.nix` — `aether-api.service` (:8100, `--sgdb stdio:mcp_server` com **visão própria** do nsgdb `/var/lib/jarbas/aether-sgdb/memory.db` + outbox I4; FileStorage não é multi-processo: um escritor por arquivo)
+- `module/services.nix` — `OPENJARVIS_AETHER_URL` no backend
+- **keepalive WSL** (`sleep infinity` como cliente persistente) — serviços systemd **não mantêm a VM viva** (vmIdleTimeout ~60s matava o organismo entre comandos; o "crash-loop" era isso)
+
+**5 fixes upstream no ciclo (AETHER `3143c2c`, nsgdb `e4e097f`):**
+1. `if_exists` probe ignorava scope (Fase 2, `1d6fdf0`) — materializa #1189
+2. API do AETHER: agente sem MemoryExpert (`AgentConfig.sgdb` existia e não era repassado) — Task::Memory abstinha sempre
+3. MemoryExpert: claims agrupados em `("memory","text")` — fatos diferentes se acusavam de contradição → grupos próprios (`subject=storage_key`)
+4. MemoryExpert: score BM25 cru clampado a 1.0 destruía a abstenção calibrada → saturação `score/(score+2)` (8.3→0.81 passa; 3.28→0.62 não)
+5. nsgdb `tokenize`: stop-words pt/en + tokens de 1 char (IDF~0 inflam o BM25 — "previsão do tempo" casava fatos de capital)
+
+**Aprendizados-chave:** seed de memória para o expert precisa dos dims EXATOS que ele consulta (`scope_app=AETHER` + `scope_run=org:1/run:0` — confirmado por debug no `infer()`); autoridade de operador (160) é o que habilita `act` (doutrina: ≥128 age, 255 é HITL); o LLM alucinou "São Paulo" como capital quando o AETHER estava sem fatos — a economia de LLM é também correção.
+
+**Pendências (Fases 4+):** EXP3 ainda aprende dentro do run (coerência); o feedback do OJ (score de trace) chega ao nsgdb mas o replay I4 (outbox → EXP3 cross-substrato) fica para a Fase 5/6; migração ext4 segue recomendada.
+
+**Próximo passo: Fase 4** — issues → gates + `recall(path=*)` por arquivo (13 anticorpos).
