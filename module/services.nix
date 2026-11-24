@@ -73,6 +73,11 @@ in
         OPENJARVIS_HOME = cfg.stateDir;
         # URL COM scheme — scheme-less quebra o parse (engine/ollama.py)
         OLLAMA_HOST = "http://127.0.0.1:11434";
+        # Fase 2: traces + scheduler no nsgdb (I1 — hipocampo do organismo);
+        # DB em <OPENJARVIS_HOME>/nsgdb/memory.db (default do adapter).
+        OPENJARVIS_TRACES_BACKEND = "nsgdb";
+        OPENJARVIS_SCHEDULER_BACKEND = "nsgdb";
+        OPENJARVIS_NSGDB_BIN = "/mnt/c/Users/msrov/Documents/neural-sgdb/target/mcp-release/release/examples/mcp_server";
         # libstdc++ dos wheels manylinux (numpy etc.) — mesmo fix do devshell
         LD_LIBRARY_PATH = lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
       };

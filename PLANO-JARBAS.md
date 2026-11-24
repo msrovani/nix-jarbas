@@ -244,3 +244,33 @@ desde a 2 · 7 e 8 no fim.
 - uv2nix (derivação pura) → Fase 8
 
 **Próximo passo: Fase 2** — adapter nsgdb único (memory+traces+scheduler) com gate #1074/#1189.
+
+## 11. Progresso da Fase 2 — ✅ CONCLUÍDA (2026-11-24)
+
+**Critério de aceite:** #1074/#1189 resolvidas com gate; fato→supersede→recall OK — **14/14 testes-gate verdes** (`tests/memory/test_nsgdb_adapter.py`).
+
+**Gate de verificação do backend do nsgdb (honesto):** `grep -ri sqlite` em todo o repo nsgdb (rs+toml) = **ZERO matches**; o `memory.db` é formato binário próprio (log-estruturado CRC32 + `Storage` trait + TKLV/TKCK, magia começa com `md/L`) — **a remoção de SQLite do OpenJarvis é real de ponta a ponta**.
+
+**Arquitetura entregue (`src/openjarvis/mcp/nsgdb_adapter.py` — adapter único I1):**
+| Porta de estado | Mapeamento para o nsgdb |
+|---|---|
+| `FactStore` (memory) | L3 `user/fact` com `if_exists=supersede` (**#1189**), authority ≥100 = `trusted`, tiers de quarentena nunca persistidos |
+| `TraceStore` | episódio L2 verbatim (u/a, recompensa do AETHER via `feedback`) + meta L3 JSON `trace-meta/<id>` (steps/tokens/latency); duplicata → `ValueError` (contrato SQLite) |
+| `SchedulerStore` | tasks L3 JSON `task/<id>`, logs `task-run/<id>/<ts>`; `get_due_tasks` filtrado em python |
+| `search()` (FTS) | recall lexical BM25 nativo sobre os payloads |
+
+**Dois bugs reais do servidor nsgdb encontrados e corrigidos (commit `1d6fdf0`):**
+1. **Probe do `if_exists` ignorava scope** — `recall_entities`/`recall_lexical` sem scope devolvem só globais (doutrina null-scoping) → memórias escopadas NUNCA eram achadas e `supersede`/`reject`/`reinforce` nunca disparavam. Fix: variantes `*_scoped` com o scope do pedido. **É a correção que materializa #1189.**
+2. **CAS (`create_only`/`expect_version`) ignorado no caminho `author=system`** (retorna antes do branch condicional) — contornado no adapter (pré-checagem via recall).
+
+**Aprendizados de integração (documentados no adapter):**
+- Episódicos L2 **não endereçam entities** (identidade = dims de scope) → keys u/a derivam por recall lexical do texto
+- `index_key=true` **exclui o payload do índice lexical** → meta/tasks não usam (get() usa entity recall)
+- L3 JSON **é indexado** no lexical ✓ (search funciona)
+- `StdioTransport` ganhou param `env` (patch mínimo upstreamável)
+
+**Organismo vivo no hipocampo:** `jarvis-backend.service` com `OPENJARVIS_TRACES_BACKEND=nsgdb`, `OPENJARVIS_SCHEDULER_BACKEND=nsgdb`, `OPENJARVIS_NSGDB_BIN=<nsgdb Linux build>`; `[memory] backend="nsgdb"` em `/var/lib/jarbas/config.toml` (owner nixos, 600). Log de boot: `Memory: active · Scheduler: active · Model: qwen3:0.6b`. DB do organismo: `/var/lib/jarbas/nsgdb/memory.db` (formato próprio, criado no boot). `ollama pull qwen3:0.6b` feito (modelo real disponível).
+
+**Pendências (Fases 3+):** Windows binary do nsgdb ainda é pré-fix (Linux build usado); recomprimir `.nsgdb/memory.db` (159MB de histórico dev); AETHER na Fase 3.
+
+**Próximo passo: Fase 3** — AETHER RouterPolicy + circuit-breaker vs baseline (I3).
