@@ -36,6 +36,10 @@
           git
           direnv
           nix-direnv
+          # Testes de deployment (download-ollama.sh) usam unzip;
+          # no FHS/CI vem de serie, no NixOS nao.
+          unzip
+          zip
           # CPU-only por decisão do plano: GPU vive no live USB (Fase 7)
           # Com `ollama-cuda` no WSL2 é o elo fraco que decidimos ELIMINAR.
           ollama

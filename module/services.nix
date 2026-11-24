@@ -16,8 +16,11 @@ in
     enable = lib.mkEnableOption "OpenJarvis backend + frontend (JARBAS)";
 
     package = lib.mkOption {
-      type = lib.types.package;
-      description = "Pacote/binario 'jarvis' (venv uv hoje, uv2nix depois).";
+      # str (não types.package): Fase 1 aponta o venv uv (/home/nixos/jarbas-venv);
+      # uv2nix (Fase 1/8) troca por path da store sem alterar as units.
+      type = lib.types.str;
+      default = "/home/nixos/jarbas-venv";
+      description = "Prefixo do binario 'jarvis' (venv uv hoje, derivacao Nix depois).";
     };
 
     stateDir = lib.mkOption {
@@ -72,6 +75,8 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "jarvis-backend.service" ];
       wants = [ "jarvis-backend.service" ];
+      # npm/node para o `npm run dev` do jarvis gui
+      path = [ pkgs.nodejs_22 ];
       serviceConfig = {
         Type = "simple";
         User = cfg.user;
@@ -92,6 +97,8 @@ in
       };
       environment = {
         OPENJARVIS_HOME = cfg.stateDir;
+        # Fallback via __file__ nao vale em wheel; explicito e robusto.
+        OPENJARVIS_FRONTEND_DIR = "/mnt/c/Users/msrov/Documents/JARBAS/OpenJarvis/frontend";
       };
     };
   };
