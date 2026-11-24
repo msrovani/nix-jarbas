@@ -8,6 +8,8 @@
     /mnt/c/Users/msrov/Documents/JARBAS/module/organismo.nix
     # Fase 1: units systemd do OpenJarvis (backend + frontend)
     /mnt/c/Users/msrov/Documents/JARBAS/module/services.nix
+    # Fase 3: aether-api (coprocessador cognitivo, I3)
+    /mnt/c/Users/msrov/Documents/JARBAS/module/aether-service.nix
   ];
 
   wsl.enable = true;
@@ -32,6 +34,8 @@
 
   # Fase 1: organismo ativo — backend (:8000) + frontend (:5173) sob systemd
   services.jarbas-openjarvis.enable = true;
+  # Fase 3: AETHER api (:8100) — roteamento aprendido (I3)
+  services.aether-api.enable = true;
 
   system.stateVersion = "26.05";
 }

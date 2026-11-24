@@ -73,6 +73,9 @@ in
         OPENJARVIS_HOME = cfg.stateDir;
         # URL COM scheme — scheme-less quebra o parse (engine/ollama.py)
         OLLAMA_HOST = "http://127.0.0.1:11434";
+        # Fase 3: AETHER no pool de engines (I3) — engine "aether" (opt-in
+        # via -m aether-local; flip do default_model é governado, Fase 5)
+        OPENJARVIS_AETHER_URL = "http://127.0.0.1:8100";
         # Fase 2: traces + scheduler no nsgdb (I1 — hipocampo do organismo);
         # DB em <OPENJARVIS_HOME>/nsgdb/memory.db (default do adapter).
         OPENJARVIS_TRACES_BACKEND = "nsgdb";
