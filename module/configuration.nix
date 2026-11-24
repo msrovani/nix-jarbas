@@ -4,7 +4,10 @@
   imports = [
     <nixos-wsl/modules>
     # Modulo JARBAS: services.ollama + estado do organismo
+    # (flake do workspace — import direto via path absoluto)
     /mnt/c/Users/msrov/Documents/JARBAS/module/organismo.nix
+    # Fase 1: units systemd do OpenJarvis (backend + frontend)
+    /mnt/c/Users/msrov/Documents/JARBAS/module/services.nix
   ];
 
   wsl.enable = true;
@@ -26,6 +29,9 @@
     curl
     jq
   ];
+
+  # Fase 1: organismo ativo — backend (:8000) + frontend (:5173) sob systemd
+  services.jarbas-openjarvis.enable = true;
 
   system.stateVersion = "26.05";
 }

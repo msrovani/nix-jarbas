@@ -32,7 +32,8 @@
           clippy
           pkg-config
           openssl
-          nodejs_22
+          # Frontend exige npm >=11.19 (package.json) — nodejs_22 traz npm10
+          nodejs_24
           git
           direnv
           nix-direnv

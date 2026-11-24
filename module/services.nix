@@ -32,6 +32,12 @@ in
     apiPort = lib.mkOption { type = lib.types.port; default = 8000; };
     frontendPort = lib.mkOption { type = lib.types.port; default = 5173; };
     user = lib.mkOption { type = lib.types.str; default = "nixos"; };
+
+    frontendDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/mnt/c/Users/msrov/Documents/JARBAS/OpenJarvis/frontend";
+      description = "Diretorio do frontend (jarvis gui resolve via OPENJARVIS_FRONTEND_DIR).";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -50,7 +56,9 @@ in
 
         # ── hardening (anticorpo: menor superfície possível) ──
         ProtectSystem = "strict";
-        ProtectHome = true;
+        # read-only (não true): o ExecStart mora em /home/nixos/jarbas-venv;
+        # true monta tmpfs sobre /home e quebra o exec (203/EXEC).
+        ProtectHome = "read-only";
         PrivateTmp = true;
         PrivateDevices = true;
         ProtectKernelTunables = true;
@@ -75,8 +83,10 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "jarvis-backend.service" ];
       wants = [ "jarvis-backend.service" ];
-      # npm/node para o `npm run dev` do jarvis gui
-      path = [ pkgs.nodejs_22 ];
+      # npm/node para o `npm run dev` do jarvis gui (npm>=11.19).
+      # bashInteractive: a unit SUBSTITUI o PATH default — sem bash, `sh`
+      # não existe e o npm falha com "spawn sh ENOENT".
+      path = [ pkgs.nodejs_24 pkgs.bashInteractive ];
       serviceConfig = {
         Type = "simple";
         User = cfg.user;
@@ -87,18 +97,23 @@ in
         UMask = "0077";
 
         ProtectSystem = "strict";
-        ProtectHome = true;
+        # read-only: idem backend (ExecStart em /home/nixos/jarbas-venv)
+        ProtectHome = "read-only";
         PrivateTmp = true;
         ProtectKernelTunables = true;
         ProtectControlGroups = true;
         NoNewPrivileges = true;
         RestrictSUIDSGID = true;
-        ReadWritePaths = [ cfg.stateDir ];
+        # vite escreve cache em node_modules/.vite dentro do checkout
+        ReadWritePaths = [ cfg.stateDir cfg.frontendDir ];
       };
       environment = {
         OPENJARVIS_HOME = cfg.stateDir;
+        # npm precisa escrever cache/log — ProtectHome=read-only impede
+        # /home, PrivateTmp dá /tmp privado e gravável.
+        HOME = "/tmp";
         # Fallback via __file__ nao vale em wheel; explicito e robusto.
-        OPENJARVIS_FRONTEND_DIR = "/mnt/c/Users/msrov/Documents/JARBAS/OpenJarvis/frontend";
+        OPENJARVIS_FRONTEND_DIR = cfg.frontendDir;
       };
     };
   };

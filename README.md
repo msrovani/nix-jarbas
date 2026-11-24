@@ -9,7 +9,7 @@ O plano completo está em [`PLANO-JARBAS.md`](PLANO-JARBAS.md).
 | Fase | Descrição | Status |
 |---|---|---|
 | **0** | NixOS no WSL2 + flake base (`ollama-cpu`) | ✅ **CONCLUÍDA 2026-11-24** — `f0-check` 6/6 |
-| 1 | Clone OpenJarvis + uv2nix + patches XDG + systemd | ⬜ |
+| **1** | Clone OpenJarvis + patches XDG/`OPENJARVIS_HOME` + units systemd | ✅ **CONCLUÍDA 2026-11-24** — pytest CI-equivalente **0 falhas / 9991 passed** · backend :8000 + frontend :5173 sob systemd hardened · estado 100% via `OPENJARVIS_HOME=/var/lib/jarbas` (empacotamento: venv uv em ext4; derivação uv2nix → Fase 8) |
 | 2 | nsgdb adapter único (memory+traces+scheduler), SQLite zero | ⬜ |
 | 3 | AETHER RouterPolicy + circuit-breaker | ⬜ |
 | 4 | Issues → gates + `recall(path=*)` | ⬜ |
@@ -24,12 +24,13 @@ O plano completo está em [`PLANO-JARBAS.md`](PLANO-JARBAS.md).
 JARBAS/
 ├── PLANO-JARBAS.md          # plano completo (constituição, interfaces, fases, riscos)
 ├── flake.nix                # devShell CPU + nixosModules.jarbas (services.ollama)
+├── module/
+│   ├── configuration.nix    # config do NixOS-WSL (imports os módulos do organismo)
+│   ├── organismo.nix        # ollama + estado /var/lib/jarbas (tmpfiles)
+│   └── services.nix         # jarvis-backend + jarvis-frontend (systemd, hardened)
+├── OpenJarvis/              # clone do upstream (ignorado pelo git — patches no PLANO §10)
 ├── .envrc                   # use nix (direnv)
-├── scripts/
-│   ├── f0-check.ps1         # valida ambiente (WSL, NixOS, flake, ollama)
-│   ├── f0-enable-wsl.ps1    # habilita features WSL (elevado)
-│   ├── f0-install-nixos.ps1 # pós-reboot: import nixos.wsl + flake check
-│   └── nixos.wsl            # bundle NixOS-WSL 2605.7.2 (baixado)
+└── scripts/                 # f0-*/f1-* (automação das fases)
 ```
 
 ## Início rápido (Fase 0)

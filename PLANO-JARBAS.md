@@ -203,3 +203,44 @@ desde a 2 · 7 e 8 no fim.
 6. Shell do harness tem parser simples: evite parênteses/acentos em comandos `bash -lc` inline
 
 **Próximo passo: Fase 1** — uv2nix + patches XDG/`JARVIS_HOME` + units systemd do OpenJarvis.
+
+## 10. Progresso da Fase 1 — ✅ CONCLUÍDA (2026-11-24)
+
+**Critérios de aceite:**
+| Critério | Resultado |
+|---|---|
+| **pytest verde** (lane do CI: `-m "not live and not cloud and not hub"`) | ✅ **0 failed · 9991 passed · 112 skipped** (baseline inicial: 136 failed / 9213 passed) |
+| **`jarvis gui` via systemd** | ✅ `jarvis-backend.service` (:8000, `/health` = `{"status":"ok"}`) + `jarvis-frontend.service` (:5173, VITE HTTP 200) — 0 units failed |
+| **zero caminho hardcoded** | ✅ todo estado passa por `core/paths.py` (`OPENJARVIS_HOME` > XDG > `~/.openjarvis`); unidades usam `OPENJARVIS_HOME=/var/lib/jarbas` |
+
+**Desvios honestos:** empacotamento **uv2nix adiado para a Fase 8** — o organismo roda do venv uv em ext4 (`/home/nixos/jarbas-venv`, symlink `.venv` no checkout). Motivo: o tempo foi investido em corrigir a suíte de testes 136→0 (maior valor para os gates das Fases 4/8 do que empacotamento puro).
+
+**Causas-raiz das 136 falhas e correções (todas documentadas):**
+| # | Causa | Correção |
+|---|---|---|
+| 1 | Extensão Rust ausente (~40 falhas) | `uv run maturin develop -m rust/crates/openjarvis-python/Cargo.toml` (cargo 1.99 ≥ 1.88 ✓) |
+| 2 | `libstdc++.so.6` não-FHS (numpy/manylinux) | `LD_LIBRARY_PATH` com `stdenv.cc.cc.lib` + `zlib` no devshell |
+| 3 | Testes `hub`/`live` rodando fora da lane | baseline = comando exato do CI (`ci.yml:97`) |
+| 4 | Fixtures assumem FHS: `PATH=/usr/bin:/bin` sem coreutils (quickstart 21 + uninstall 9 + arm64 5/unzip) | 3 patches mínimos herdam o PATH do ambiente; `unzip`/`zip` no devshell |
+| 5 | **CRLF** no clone Windows (`autocrlf=true`) — 9 testes quebravam `set -euo pipefail` | `git config core.autocrlf false` + `checkout-index -f -a` + índice recriado |
+| 6 | `OLLAMA_HOST` scheme-less exportado pelo devshell quebrava URL do engine + mocks respx | removido do shellHook (default `http://localhost:11434`); units usam URL com scheme |
+| 7 | **Latência de stat 9p** (~8ms/módulo × ~1500 = 13s de import → timeout 10s sob xdist) | `.venv` movida para **ext4** (`UV_PROJECT_ENVIRONMENT=/home/nixos/jarbas-venv` + symlink); import 13s → 4.6s; suíte 4:57 → **2:34** |
+| 8 | `pyc` em `/mnt/c` (I/O 9p) | `PYTHONPYCACHEPREFIX=$HOME/.cache/jarbas/pycache` (ext4) |
+| 9 | flake re-copiava GBs (OpenJarvis .venv/target/.git) a cada edição | **`git init`** no JARBAS: fonte do flake = só rastreados (26 arquivos, 84K) — eval 10min → **0.7s** |
+
+**Patch no OpenJarvis (3 arquivos, candidates a upstream):**
+- `tests/install/test_quickstart_prerequisites.py` — PATH herda ambiente (stubs de bindir em primeiro)
+- `tests/install/test_uninstall.py` — idem
+- *(scripts upstream funcionam; `unzip` resolvido via devshell, sem patch)*
+
+**Units systemd (`module/services.nix`):**
+- `jarvis-backend` — `jarvis serve :8000`, hardening: ProtectSystem=strict, **ProtectHome=read-only** (true quebra exec de `/home/nixos/jarbas-venv` → 203/EXEC), PrivateTmp, PrivateDevices, NoNewPrivileges, RestrictSUIDSGID, `StateDirectory=jarbas`, `OPENJARVIS_HOME=/var/lib/jarbas`, `OLLAMA_HOST=http://127.0.0.1:11434`
+- `jarvis-frontend` — `jarvis gui --no-browser --no-server :5173`, `path = [nodejs_24 bashInteractive]` (**npm ≥11.19**; nodejs_22 traz npm10; a unit SUBSTITUI o PATH — sem bash → `spawn sh ENOENT`), `HOME=/tmp` (npm log/cache), `OPENJARVIS_FRONTEND_DIR` explícito, `ReadWritePaths` inclui `node_modules/.vite`
+- frontend dependencies: `npm install` (567 pkgs) no checkout
+
+**Pendências conhecidas (Fases 2+):**
+- Modelo não puxado ainda (`Engine: multi`, `bigcode/starcoder2-15b` de config default) — `ollama pull` real na Fase 2/3
+- Frontend serve UI mas não há modelo para conversar — gate `tok/s` fica na Fase 7
+- uv2nix (derivação pura) → Fase 8
+
+**Próximo passo: Fase 2** — adapter nsgdb único (memory+traces+scheduler) com gate #1074/#1189.
