@@ -1,0 +1,15 @@
+result
+result-*
+.direnv/
+.venv/
+__pycache__/
+*.pyc
+target/
+node_modules/
+
+# Clone do upstream — fonte enorme p/ flake (.venv, target, .git do clone).
+# Nossos patches no clone estao documentados em PLANO-JARBAS.md §9.
+OpenJarvis/
+# Bundle NixOS-WSL (551 MB) baixado pelos scripts
+scripts/*.wsl
+scripts/*.wsl.sha256

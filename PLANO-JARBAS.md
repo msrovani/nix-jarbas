@@ -1,0 +1,205 @@
+# PLANO JARBAS — Simbiose NixOS ⟷ OpenJarvis ⟷ neural-sgdb ⟷ AETHER
+
+> **Definição:** um assistente que percebe seu próprio SO como corpo, o gerencia como
+> sistema declarativo com rollback, aprende com sua própria operação e se aprimora por
+> conta própria — dentro de uma constituição que não pode violar.
+>
+> Data de fechamento do plano: 2026-11-23 · Memórias do projeto: escopo `jarbas` no nsgdb
+
+---
+
+## 1. A constituição (a mesma lei em 3 camadas)
+
+| Norma | nsgdb (conhecimento) | AETHER (decisão) | NixOS (mecanismo) |
+|---|---|---|---|
+| Toda afirmação precisa de fonte | L4 doutrina + `citation` | autoridade 60–128 = não age | `nix flake check` exige origem no flake |
+| Nada aplicado sem verificação | `remember` exige entities/escopo | `Verifier` + `SuccessCriteria` antes do reward | geração nova só após build verde |
+| Esquecer é obrigatório | TTL honrado no `expire_ttl` | replay + poda de episódios | limite de gerações + `nix-collect-garbage` |
+| O humano tem a última palavra | `forget` exige autoridade ≥128 | `hold` → HITL; 255 só humano | `nixos-rebuild` pode exigir confirmação |
+| Memória é dado, não instrução | doutrina nsgdb | ADR-003 | — |
+
+**Papéis:** NixOS = corpo · OpenJarvis = córtex (LLM, lento) · AETHER = cerebelo/reflexo
+(sem LLM, <200 ms) · nsgdb = hipocampo (memória governada) · issues do OpenJarvis =
+sistema imunológico (gates executáveis).
+
+---
+
+## 2. As 5 interfaces da simbiose (só 2 protocolos: MCP + HTTP)
+
+| # | De → Para | Mecanismo | O que flui |
+|---|---|---|---|
+| **I1** | OpenJarvis ⇄ nsgdb | **MCP** (`src/openjarvis/mcp/` ↔ servidor MCP do nsgdb) | Memory backend + TraceStore + Scheduler (substitui SQLite) |
+| **I2** | nsgdb → OpenJarvis | **`recall(path=*)` + `curate(set_trigger)`** | Editar um arquivo injeta regras/issues daquele caminho |
+| **I3** | OpenJarvis ⇄ AETHER | **HTTP** `POST /v1/aether/agent` (RouterPolicy) + `LanguagePort` → engine OJ | Roteamento aprendido (OJ→AETHER); LLM como tool cara escolhida por EFE (AETHER→OJ) |
+| **I4** | AETHER → nsgdb | já existe (`docs/SGDB_INTEGRATION.md`, T2, outbox) | Learner persiste política versionada; `recall→phase` alimenta o planner |
+| **I5** | aether-governor → NixOS | telemetria 60 Hz → trace → recompensa → proposta de config | O corpo sente a si mesmo e se reconfigura |
+
+**Laço de auto-melhoria (o "por conta próprio"):**
+```
+interação → EventBus → TraceCollector → nsgdb L2 (episódio)
+  → AETHER Learner (reward verificado) → política EXP3 atualizada → roteia melhor
+  → padrão recorrente detectado → distila em skill / regra L3 / config Nix
+   → quarentena (autoridade 60–120) → EFE de aplicar
+    → nix flake check + gates pytest (verificação mecânica)
+     → nixos-rebuild = nova geração (rollback garantido)
+      → pós-métrica: melhorou? reward=1, autoridade sobe | piorou? rollback + anti-pattern
+```
+
+**Singularidade das portas:** mutação só via `nixos-rebuild` · aprendizado só via
+`commit_run` · decisão só via planner AETHER · conhecimento só via nsgdb.
+
+---
+
+## 3. Decisões fechadas
+
+1. **SQLite — remoção TOTAL do OpenJarvis:**
+   - memory + traces + scheduler → **nsgdb**
+   - auditoria → **journal hash-chain** próprio (append-only, tamper-evidence)
+   - telemetria → **JSONL particionado** em `$XDG_STATE_HOME/openjarvis/telemetry/`
+   - ⚠️ Gate de verificação: checar backend interno do próprio nsgdb; se usar SQLite,
+     o crédito da remoção é do OpenJarvis e fica documentado (não ocultado)
+   - Resolve: **#1074** (híbrido nunca persiste) e **#1189** (fatos obsoletos sem supersede)
+
+2. **GPU vive no live USB bare-metal; WSL2 é bancada de dev CPU-only:**
+   - `ollama-cpu` sempre verde no WSL2 — o elo fraco CUDA/WSL2 é **eliminado**, não consertado
+   - Live USB: first-boot detecta hardware → perfil (`cuda`/`rocm`/cpu) → `nixos-rebuild`
+     → **gate numérico `tok/s`** aceita o perfil ou cai para CPU
+   - Mesmo flake, dois targets: dev (WSL2, CPU) e runtime (USB, GPU)
+
+3. **GRPO/treino de pesos — fronteira constitucional (ADR-002):**
+   - Pesos de rede **não são parâmetro** deste organismo — escolha registrada como ADR
+   - Pesos aprendíveis são **textuais**: prompts, skills, θ EXP3/LinUCB, config Nix —
+     diffáveis, versionáveis, com rollback (geração Nix / tag git)
+   - Se um dia for preciso: pipeline **offline separado** (LoRA externa) entra como
+     artefato de modelo com tag, passando pela quarentena — **fora do loop, dentro da governança**
+
+4. **AETHER — mandato restrito e kill-criteria:**
+   - Só **roteia** (espaço ~10 tools/especialistas; os 205 átomos de demo não afetam o router)
+   - Conhecimento vem do nsgdb (AETHER pergunta, hipocampo responde)
+   - **Circuit-breaker:** abaixo da baseline heurística em N episódios → degrada para
+     fallback OJ + flag; persistir → vira opt-in
+   - **Kill-criteria global:** 2 ciclos de gate vermelho → substrato removido
+   - Fallback heurístico do OJ é **permanente** (abstain ≠ quebra)
+
+5. **Quarentena LLM com verificação mecânica:**
+   ```
+   saída LLM → schema JSON → citação (autoridade 60–128, nunca age sozinha)
+     → É FATO?    → 2 fontes independentes para promover
+     → É AÇÃO?    → nix flake check + gates pytest = corroboração por máquina → promove
+     → nunca 255 sem HITL → gate anti-injeção (AETHER G-A4)
+   ```
+   Fatos exigem corroboração humana; ações no SO exigem só build verde (erro é
+   reversível por construção — geração).
+
+6. **Adaptação ao modelo NixOS = layout de deployment, não reescrita de código:**
+   - Imutável: `/nix/store/<h>-openjarvis` (uv2nix) · Config: `/etc/openjarvis/`
+     (gerado do flake) · Estado: `/var/lib/openjarvis/` (+ `/persist` no live)
+   - Patches mínimos (~3–5): `JARVIS_HOME`/XDG nos caminhos, state dir explícito,
+     matar `install.sh` no caminho Nix, units systemd com hardening
+     (`ProtectSystem=strict`, `StateDirectory=`)
+   - `buildFHSEnv` só como escape hatch (desktop Tauri fica fora da ISO — live usa `jarvis gui`)
+
+---
+
+## 4. Issues do OpenJarvis → sistema imunológico (13 anticorpos)
+
+| Issue | Correção no clone | Anticorpo (gate) |
+|---|---|---|
+| **#1074** híbrido nunca persiste | `NsgdbMemoryBackend` | roundtrip store→search |
+| **#1189** fatos obsoletos | `remember`+`supersede`, nunca overwrite | fato A→A' → recall devolve A' |
+| **#1332** shell ignora timeout/env | shell rota pelo `ToolExecutor` do AETHER | timeout dispara; env limpo (gate G-A1) |
+| **#472** skills sem scan | `security/scanner.py` → quarentena 60–120 | skill maliciosa nunca atinge `act` |
+| **#1173** LoopGuard divergente | regras moram no nsgdb, ambos os caminhos consultam | mesmo input → mesmo veredito |
+| **#1175** loader rejeita templates | fix parser + schema unificado | todos os templates shipped carregam |
+| **#1212** Docker Rust desatualizado | **flake pina a toolchain** | `nix flake check` em CI |
+| **#1062/#1184/#1211** fricção Windows | **eliminados por construção** (NixOS+WSL2) | smoke: `jarvis gui` via systemd |
+| **#1172** fetch sem `authHeaders` | header centralizado | 401 impossível com API key setada |
+| **#1088** shape aninhado `tool_calls` | normalização em `_openai_compat` | fixture OpenRouter real |
+| **#1077** voz quebra servidor | deps de voz **empacotadas no flake** | import faster-whisper/kokoro no CI |
+| **#274** fonte de inferência não escolhível | `config.toml` do flake; `jarvis init` declarativo | preset troca engine sem tocar código |
+| **#475** scaffolding-dependence (RFC) | ablação vira gate | artefato JSON com seed/host (tier T0–T3) |
+
+---
+
+## 5. Mitigações de risco (estado final)
+
+| Risco | Mitigação |
+|---|---|
+| **Live USB 32 GB** | raiz squashfs `ro` (nunca escreve) + `/persist` ~28,5 GB: modelos 8–10 GB, nsgdb+traces ≤2 GB (TTL/`decay`), AETHER <100 MB, workspace ~16 GB · `tmpfs` em `/tmp` e `/var/log` · **zram** no lugar de swap em disco (zero escrita USB) · modo degradado declarado se persist ausente (efêmero + aviso no `jarvis doctor`) · qwen3:1.5b no store da ISO p/ offline · gravação `dd`/Rufus DD mode + checksum |
+| **GRPO fora** | ver §3.3 — fronteira ADR + "pesos textuais" + pipeline offline opcional |
+| **WSL2+CUDA** | ver §3.2 — eliminado: dev=CPU, runtime=USB com gate `tok/s` |
+| **AETHER 205 átomos** | ver §3.4 — mandato=roteamento + nsgdb como conhecimento + circuit-breaker |
+| **LLM não confiável** | ver §3.5 — schema→citação→60–128→verificação mecânica (ações) / 2 fontes (fatos) / 255=HITL |
+| **4 substratos = 4 superfícies** | só 2 protocolos (MCP+HTTP) · 1 flake, 1 lock, 1 CI · mandato único por substrato · **kill-criteria: 2 ciclos vermelhos → remove** |
+
+**Contrato de cancelamento:** se qualquer peça não provar valor numericamente, ela sai
+sem arrastar as outras — o fallback de cada uma é permanente: sem AETHER → heurística ·
+sem GPU → CPU · sem persist → modo degradado · sem LLM → abstenção.
+
+---
+
+## 6. Fases
+
+| # | Fase | Critério de aceite |
+|---|---|---|
+| **0** | NixOS no WSL2 + flake base (`ollama-cpu`) | `nix develop` + `ollama serve` + rollback de geração testado |
+| **1** | Clone OpenJarvis + uv2nix + patches XDG/`JARVIS_HOME` + units systemd | pytest verde; `jarvis gui` via systemd; zero caminho hardcoded |
+| **2** | nsgdb adapter único (memory+traces+scheduler) + verificação backend nsgdb | **#1074/#1189** resolvidas com gate; fato→supersede→recall OK |
+| **3** | AETHER RouterPolicy + circuit-breaker vs baseline | loop trace→nsgdb→EXP3→roteamento fechado; **#1332** via executor |
+| **4** | Issues → gates + `recall(path=*)` por arquivo | 13 anticorpos verdes; editar o arquivo certo injeta a regra certa |
+| **5** | Auto-melhoria: quarentena → `flake check`+gates → geração → pós-métrica | 1 melhoria real do SO aplicada e validada pelo organismo |
+| **6** | Doutrina L4: ADR "sem pesos" + `commit_run` + health/tensions no fluxo | constituição recuperável via `recall(scope=...)` |
+| **7** | Live USB 32 GB: raiz ro, `/persist`, zram, degradado, **GPU no first-boot** | boot em PC limpo → chat <3 min → memória recallável → **gate `tok/s`** |
+| **8** | Auditoria hash-chain + telemetria JSONL → **SQLite zero** | `grep sqlite` no repo = vazio (salvo backend do nsgdb, documentado) |
+
+**Ordem:** 0→1→2 bloqueiam · 3 e 4 em paralelo · 5 só com 2+3 verdes · 6 contínuo
+desde a 2 · 7 e 8 no fim.
+
+---
+
+## 7. Referências
+
+- **OpenJarvis:** github.com/open-jarvis/OpenJarvis · paper arXiv:2605.17172 · docs `docs/architecture/overview.md`
+- **AETHER:** github.com/msrovani/AETHER · `docs/AETHER_AGENT_ROADMAP.md` (v2.6) · `docs/SGDB_INTEGRATION.md` · ADR-001…013
+- **neural-sgdb:** MCP (remember/recall/health/curate/decide) · escopo `jarbas` · gatilhos `**/JARBAS/**` e `**/[Oo]pen[Jj]arvis/**`
+- **NixOS:** módulo `services.ollama` · `isoImage` · `uv2nix`/`pyproject-nix` · `impermanence`
+
+## 8. Estado da memória (2026-11-23)
+
+- 11 + 1 memórias L3 gravadas no escopo `jarbas` (decisões, fatos, anti-padrões, aprendizados)
+- 2 gatilhos de caminho ativos:
+  - `**/JARBAS/**` → `sys/trigger/99b117669eeb5610` (namespaces: projeto/jarbas, mom/decision, plano/fases)
+  - `**/[Oo]pen[Jj]arvis/**` → `sys/trigger/9bb33f0c077596af` (namespaces: projeto/jarbas, openjarvis/analise, sqlite/remocao, mom/anti-pattern)
+- `commit_run` fechado no run `jarbas-plano-v1` (3 facts + 2 anti-patterns)
+- ⚠️ **Regra I2:** toda `recall(path=...)` do workspace deve passar `scope="jarbas"`
+  — sem scope o nsgdb só vê memórias globais (null-scoping); verificado: 0 hits sem
+  scope, 5 hits com scope
+
+## 9. Progresso da Fase 0 — ✅ CONCLUÍDA (2026-11-24)
+
+| Item | Status |
+|---|---|
+| Features WSL2 habilitadas (UAC) + reboot | ✅ WSL v3.0.5, kernel 6.18.58 |
+| Bundle NixOS-WSL **2605.7.2** (`nixos.wsl`) | ✅ 551 MB, sha256 `e7180ad5...` confere |
+| Import `NixOS` → `%LOCALAPPDATA%\wsl\JARBAS-NixOS` | ✅ exit=0 |
+| Nix 2.34.7 + flakes (`nix-command flakes`) | ✅ declarado em `configuration.nix` (nix.conf é gerado) |
+| `nixos-rebuild switch` (3× — iteração) | ✅ `Done.` |
+| `services.ollama` = `pkgs.ollama-cpu` | ✅ **enabled + active** (API mudou: `acceleration` removido em 26.05) |
+| `/var/lib/jarbas/{traces,telemetry,nsgdb}` | ✅ tmpfiles (grupo `users`, não `nixos`) |
+| `wsl-mnt-guard` 203/EXEC | ✅ resolvido com `L+ /bin/true` (NixOS não-FHS × WSL) |
+| **Devshell** | ✅ uv 0.13.9 · cargo 1.99.0 · node v22.23.5 · python 3.12.16 |
+| **Ollama API** | ✅ `{"version":"0.24.0"}` em localhost:11434 |
+| **Rollback de geração** | ✅ 4→3→4 testado, estado íntegro, 0 units falhando |
+| **`f0-check.ps1`** | ✅ **6/6 passaram, 0 falharam** |
+| Clone OpenJarvis (Fase 1 adiantada) | ✅ 2230 arquivos em `OpenJarvis/` |
+
+### Lições da Fase 0 (aprendidas na implementação)
+
+1. `/etc/nix/nix.conf` é **gerado** pelo NixOS — experimentais vão em `nix.settings.experimental-features` no `configuration.nix`
+2. NixOS 26.05: `services.ollama.acceleration` **removido** → `package = pkgs.ollama-cpu`
+3. NixOS-WSL: user `nixos` tem grupo primário **`users`** (100), não `nixos`
+4. WSL gera unit com `ExecStart=/bin/true` → NixOS não-FHS dá 203/EXEC → symlink via tmpfiles
+5. `Invoke-WebRequest` em downloads grandes pode truncar (200/551 MB) — usar `curl -C -` + conferir sha256
+6. Shell do harness tem parser simples: evite parênteses/acentos em comandos `bash -lc` inline
+
+**Próximo passo: Fase 1** — uv2nix + patches XDG/`JARVIS_HOME` + units systemd do OpenJarvis.

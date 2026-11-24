@@ -1,0 +1,5 @@
+START 2026-11-23T22:51:01.2475614-03:00
+ENABLED Microsoft-Windows-Subsystem-Linux = True
+ENABLED VirtualMachinePlatform = True
+STATE Microsoft-Windows-Subsystem-Linux = Enabled
+STATE VirtualMachinePlatform = Enabled
