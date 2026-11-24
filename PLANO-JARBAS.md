@@ -273,4 +273,6 @@ desde a 2 · 7 e 8 no fim.
 
 **Pendências (Fases 3+):** Windows binary do nsgdb ainda é pré-fix (Linux build usado); recomprimir `.nsgdb/memory.db` (159MB de histórico dev); AETHER na Fase 3.
 
+**Observação de estabilidade (2026-11-24 ~15:30):** após restart da WSL com o **host Windows sob carga (CPU 62%, 1.8GB/15.7GB livres)**, o 9p degradou ~4× (abertura de arquivo: 31ms; stat: 10ms) — a regressão completa da Fase 2 ficou 9:20 (vs 2:34 limpa) com 3 falhas de timeout **ambientais** (`complexity` ×2 e `tool_timeout` ×1 — passam com a máquina ociosa; os 14 gates do adapter passam em qualquer condição). O `jarvis-frontend` (vite sobre 9p) só sobe com o host ocioso — a unit fica em `Restart=on-failure` e sobe sozinha quando a carga cair. **Ação estrutural recomendada (Fase 3): migrar o workspace para ext4** (`/home/nixos/JARBAS`) — mata a classe inteira de problemas 9p (performance + flakiness); pendência de acessar o checkout via `\\wsl.localhost` pelas ferramentas Windows.
+
 **Próximo passo: Fase 3** — AETHER RouterPolicy + circuit-breaker vs baseline (I3).
