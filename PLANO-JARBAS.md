@@ -310,3 +310,33 @@ desde a 2 · 7 e 8 no fim.
 **Pendências (Fases 4+):** EXP3 ainda aprende dentro do run (coerência); o feedback do OJ (score de trace) chega ao nsgdb mas o replay I4 (outbox → EXP3 cross-substrato) fica para a Fase 5/6; migração ext4 segue recomendada.
 
 **Próximo passo: Fase 4** — issues → gates + `recall(path=*)` por arquivo (13 anticorpos).
+
+## 13. Progresso da Fase 4 — ✅ CONCLUÍDA (2026-11-24)
+
+**Critério de aceite:** 13 anticorpos verdes; editar o arquivo certo injeta a regra certa — **ambos verdes**.
+
+**Relatório dos gates:** `59 passed, 2 skipped` (anticorpos 11 + adapter nsgdb 14 + shell_exec 23 + engine aether 11; os 2 skipped são Windows-only).
+
+| Issue | Gate | Estado |
+|---|---|---|
+| #1074 híbrido nunca persiste | roundtrip store→search (adapter) | ✅ F2 |
+| #1189 fatos obsoletos | fato A→A′ → recall devolve A′ (supersede) | ✅ F2 |
+| #1332 shell ignora timeout/env | fast path Rust desativado + 3 testes reativados | ✅ F3 |
+| #1173 LoopGuard divergente | **um caminho, um veredito** (Rust off até paridade) + determinismo entre instâncias | ✅ F4 |
+| #1175 loader rejeita shipped | **todos** os templates/recipes/skills carregam no loader Python (44 arquivos) | ✅ F4 |
+| #1212 Docker Rust 1.88 | toolchain pinada no flake, rustc ≥ 1.89 | ✅ F4 |
+| #1062/#1184/#1211 fricção Windows | eliminados por construção — smoke das 3 portas do organismo | ✅ F1/F4 |
+| #1172 fetch sem authHeaders | **corrigido** (Desktop `request()` central + `useTauriApi`) + gate estático (zero fetch cru fora dos helpers) | ✅ F4 |
+| #1088 tool_calls aninhado | **corrigido** (OpenRouter/AtlasCloud → shape flat) + gate com fixture wire | ✅ F4 |
+| #1077 voz quebra servidor | imports de speech graciosos sem deps | ✅ F4 |
+| #274 fonte não escolhível | 2 engines com model ids distintos no pool (config troca sem código) | ✅ F4 |
+| #475 scaffolding-dependence (RFC) | **artefato de ablação** JSON (tier T0-certified-local / T2-local-llm, seed, host) | ✅ F4 (v1) |
+| #472 skill sem scan | payload de injeção → flagado + quarentena; loader rejeita com `scan_for_injection` | ✅ F4 |
+
+**I2 — `recall(path=*)` por arquivo ✅:** 13 trigger rules no nsgdb (`curate op=set_trigger`, padrões glob por arquivo → regras `anticorpo/g-*`). Fluxo vivo: `scripts/f4-gate.sh src/openjarvis/tools/shell_exec.py` → **injeta a regra G-1332** → extrai o node de teste → **roda o gate** (23 passed). Arquivo sem anticorpo → "nenhuma regra injetada".
+
+**Correções no clone (commit `5ae615b`):** `agents/loop_guard.py` (determinismo), `engine/cloud.py` (flat shape ×2), `frontend/src/components/Desktop/lib/api.ts` + `hooks/useTauriApi.ts` (authHeaders central), `tests/gates/test_anticorpos_jarbas.py` (a suíte imunológica).
+
+**Nota honesta:** #1332/#1173 foram resolvidos pelo padrão "Rust off até paridade" (o mesmo que os mantenedores escolheram para #1332) — a evolução "regras no nsgdb" dos dois caminhos fica para quando o Rust tiver paridade de regras. O gate G-1175 valida o loader Python (em nossa stack o Rust loader não está no caminho de execução).
+
+**Próximo passo: Fase 5** — auto-melhoria: quarentena → `flake check` + gates → geração → pós-métrica.
