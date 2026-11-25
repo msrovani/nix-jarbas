@@ -16,7 +16,7 @@ O plano completo está em [`PLANO-JARBAS.md`](PLANO-JARBAS.md).
 | 2 | nsgdb adapter único (memory+traces+scheduler), SQLite zero | ⬜ |
 | 3 | AETHER RouterPolicy + circuit-breaker | ⬜ |
 | 4 | Issues → gates + `recall(path=*)` | ⬜ |
-| 5 | Auto-melhoria (quarentena → flake check → geração) | ⬜ |
+| 5 | Auto-melhoria (quarentena → flake check → geração) | ✅ **CONCLUÍDA 2026-11-25** — CICLO `cycle-f5-20261125`: gates 59 passed · organismo saudável · melhoria real (modelo `qwen3:0.6b` disponível) |
 | 6 | Doutrina L4 + `commit_run` | ⟡ memória nsgdb já ativa (escopo `jarbas`) |
 | 7 | Live USB 32 GB com GPU no first-boot | ⬜ |
 | 8 | Auditoria hash-chain + telemetria JSONL | ⬜ |

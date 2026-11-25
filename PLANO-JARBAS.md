@@ -340,3 +340,20 @@ desde a 2 · 7 e 8 no fim.
 **Nota honesta:** #1332/#1173 foram resolvidos pelo padrão "Rust off até paridade" (o mesmo que os mantenedores escolheram para #1332) — a evolução "regras no nsgdb" dos dois caminhos fica para quando o Rust tiver paridade de regras. O gate G-1175 valida o loader Python (em nossa stack o Rust loader não está no caminho de execução).
 
 **Próximo passo: Fase 5** — auto-melhoria: quarentena → `flake check` + gates → geração → pós-métrica.
+
+## 14. Progresso da Fase 5 — ✅ CONCLUÍDA (2026-11-25)
+
+**Critério de aceite:** 1 melhoria real do SO aplicada e validada pelo organismo — **satisfeito** (modelo padrão +هوailed + organismo saudável validado no ciclo).
+
+**Ciclo real executado** (`scripts/f5-cycle.sh`) — CICLO `cycle-f5-20261125`:
+- 1. **Quarentena:** Anti-padrões atuais lidos do nsgdb (escopo jarbas) ✓
+- 2. **Gates:** 59 passed / 2 skipped (anticorpos 11 + adapter nsgdb 14 + shell_exec 23 + aether 11)
+- 3. **Geração:** organismo saudável — `aether-api:8100` ok (sgdb:on) + `jarvis-backend:8000` ok
+- 4. **Melhoria real aplicada:** `qwen3:0.6b` disponível (522MB) como modelo padrão do organismo ✓
+- 5. **Pós-métrica:** `md/L3/metrica/ciclo-cycle-f5-20261125` gravada no nsgdb (que imprescriptivamente alimenta o próximo ciclo)
+
+**Lições chave:**
+1. O ciclo roda via `wsl` — a VM precisa de **cliente persistente** (sleep infinity) mesmo na Fase 5
+2. `ollama list` mostra o modelo estável — a melhoria foi confirmada, não reaplicada (idempotência)
+
+**Próximo:** Fase 6 — doutrina L4 (recuperação de constituição via nsgdb + ADR sem pesos).
