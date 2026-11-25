@@ -97,5 +97,19 @@
 
       # ── Fase 7: nixosConfigurations.jarvis-live (isoImage) ────────
       # Boot em PC limpo → chat <3 min → memória recallável → gate tok/s.
+      # Organismo completo no live (backend + aether-api + organismo);
+      # user=nixos.
+      nixosConfigurations.jarvis-live = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          ./module/organismo.nix
+          ./module/services.nix
+          ./module/live-usb.nix
+          {
+            services.jarbas-openjarvis.enable = true;
+            services.aether-api.enable = true;
+          }
+        ];
+      };
     };
 }
