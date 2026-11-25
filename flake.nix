@@ -104,6 +104,7 @@
         modules = [
           ./module/organismo.nix
           ./module/services.nix
+          ./module/aether-service.nix
           ./module/live-usb.nix
           {
             services.jarbas-openjarvis.enable = true;
