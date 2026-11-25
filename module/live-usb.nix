@@ -13,7 +13,7 @@ let
     (lib.readFile ./f7-profile.sh);
 in
 {
-  services.zramGenerator.swapStreams = {
+  services.zram-generator.swapStreams = {
     zram0 = 8;
     zram1 = 4;
   };
