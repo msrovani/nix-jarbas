@@ -380,6 +380,19 @@ desde a 2 · 7 e 8 no fim.
 **Nota honesta/tempo:** nixos-generators **deprecated** — upstreamed no nixpkgs 25.05; o caminho novo é `nixos-rebuild build-image` (migração trivial, documentada).
 **Gates de aceite para hardware real (não testáveis no WSL):** flash USB 32GB · boot em PC limpo · chat <3min · memória recallável · gate `tok/s` GPU real · **raiz ro + `/persist`** (estado do organismo em `/persist` — `StateDirectory=jarbas` aponta pra lá; hoje em `/var/lib/jarbas`).
 
+## 18. Model-fit runtime — a inteligência escolhida por função (2026-11-26)
+
+O organismo agora **escolhe seus modelos conforme o hardware**, por propósito:
+`geral` (Chat/General) · `visao` (Multimodal) · `emb` (Embedding) · `reason` (Reasoning) · `codigo` (Coding).
+
+- **`scripts/f7-model-fit.py`** — 1 chamada `llmfit recommend --json` (contrato estável) → top por categoria (score desc, fit compatível) → mede **score · tps estimado · best_quant · memória · tamanho de download · contexto útil** → compara com o que o ollama serve por propósito → registra **`key=model-fit/<propósito>` no nsgdb (supersede por ciclo)** — continuidade de memória/conhecimento/contexto (recall por `entities=proposito/<p>`).
+- **First-boot do live USB** (`f7-profile.sh` → `/etc/jarbas/jarbas-model-fit --apply`): perfila o HW (GPU/CPU via nvidia-smi/rocm-smi + llmfit), puxa o vencedor de cada propósito.
+- **Ciclo F5 (etapa 3b)**: re-fit a cada ciclo — HW mudou? A melhoria entra na quarentena do ciclo.
+- **Gate**: modelo servido == recomendado; `tok/s` real (f5-toks) vs `estimated_tps` do llmfit.
+- **`nix-ld` declarado** (binários manylinux × NixOS); llmfit via `uv tool` (ou `uvx` no live).
+- Probe real (WSL, CPU-only, 7.61GB): `geral`→Llama-3.3-Tiny-Instruct-boolq (0.08GB download, ctx 131k); `emb`→mamba3 (0.5GB); visão/reason/codigo sem candidato compatível neste HW (registrado como estado).
+- **Nota honesta**: o ranking do llmfit pode preferir modelos pequenos/estranhos em CPU fraca — o **pull é opt-in** (`--apply`); o recall do histórico (supersede) mantém o porquê de cada troca.
+
 **Próximo passo: Fase 8** — auditoria hash-chain + telemetria JSONL → SQLite zero total.
 
 ## 17. Progresso da Fase 8 — ✅ FASE-8 V1 CONCLUÍDA (2026-11-26)
