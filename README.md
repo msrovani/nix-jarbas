@@ -16,7 +16,7 @@ O plano completo está em [`PLANO-JARBAS.md`](PLANO-JARBAS.md).
 | **5** | Auto-melhoria (quarentena → `flake check` + gates → geração) | ✅ **CONCLUÍDA 2026-11-25** — CICLO `cycle-f5-20261125`: gates 59 passed · organismo saudável · melhoria real (modelo `qwen3:0.6b` disponível) |
 | **6** | Doutrina L4 + `commit_run` + health/tensions | ✅ **CONCLUÍDA** — `docs/L4-SEM_PESOS.md` (ADR sem pesos) · `commit_run` F5-retro + `f6-cycle.sh` · health/tensions/staleness no fluxo · constituição recuperável via `recall(scope=jarbas)` |
 | **7** | Live USB 32 GB com GPU no first-boot | ✅ **CONCLUÍDA** — `nixosConfigurations.jarvis-live` (ISO `iso` via nixos-generators) · zram · `jarbas-f7-profile` primeiro-boot GPU/CPU · degradado · gate tok/s · veja §15 |
-| **8** | Auditoria hash-chain + telemetria JSONL → SQLite zero | ✅ **FASE-8 V1 CONCLUÍDA 2026-11-26** — auditoria → **journal append-only JSONL + Merkle hash-chain próprio** (18/18 testes, sem sqlite3) · memory/traces/scheduler → **nsgdb canônico no organismo** (59 gates verdes) · `grep sqlite` **270→28 arquivos classificados** em `docs/F8-SQLITE-ZERO.md` (v2 deferida explicitamente: telemetria JSONL-particionado + scrub C) |
+| **8** | Auditoria hash-chain + telemetria JSONL → SQLite zero | ✅ **FASE-8 V2 CONCLUÍDA 2026-11-26** — v1: auditoria → **journal append-only JSONL + Merkle** (18/18) + nsgdb canônico (59 gates) · v2: **telemetria JSONL-particionada completa** (store+aggregator sem sqlite3, `jsonl.py`, metrics endpoint, 306+328 verdes, regressão zero 10010 passed) · grep 270→**113 menções/27 arquivos** classificados em `docs/F8-SQLITE-ZERO.md` (v3 = scrub C/B restante documentado) |
 
 ## Estrutura
 

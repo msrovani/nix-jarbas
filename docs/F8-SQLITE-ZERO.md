@@ -43,8 +43,10 @@ Fase 2 (adapter) + organismo ligado (`OPENJARVIS_TRACES_BACKEND=nsgdb`, `OPENJAR
 - **`telemetry/jsonl.py`** (novo) — partições diárias em `<db_path>.d/` (`telemetry-YYYYMMDD.jsonl`, `mining-YYYYMMDD.jsonl`), append + fsync, leitura em ordem temporal, `clear_partitions`.
 - **`telemetry/store.py`** reescrito — **zero sqlite3**: batched writes → partições diárias; interface idêntica (`record`, `record_mining_stats`, `flush`, `list_recent`, `list_recent_mining_stats`, `subscribe_to_bus`, `close`, `_fetchall` compat); **metadata continua string JSON** (compat); `iter_records()` novo (o aggregator consome).
 - **`telemetry/aggregator.py`** reescrito — **zero sqlite3**: `_safe_col`/SQL → agregação Python sobre as partições; mesmos resultados (`ModelStats`, `EngineStats`, `AggregatedStats`, `per_model_stats`, `per_engine_stats`, `top_models`, `summary` com weighted avg, `per_batch_stats`, `export_records`, `record_count`, `clear`).
-- **Testes**: `tests/telemetry/` **306 passed / 1 skipped** — 9 testes atualizados aos contratos JSONL (PRAGMA→partições, índice posicional→nome de coluna, leitor separado→aggregator próprio, close no-op idempotente, metadata string-JSON mantido).
-- **grep**: `telemetry/` = **0 arquivos com sqlite3**; total geral **270 → 261 menções** (27 arquivos, de 28).
+- **`server/api_routes.py`** — `/metrics` lê as partições (`<db_path>.d`), não o arquivo legado.
+- **Testes**: `tests/telemetry/` **306 passed / 1 skipped** + `test_api_routes` 19/19 — 9 testes atualizados aos contratos JSONL (PRAGMA→partições, índice posicional→nome de coluna, leitor separado→aggregator próprio, close no-op idempotente, metadata string-JSON mantido).
+- **Regressão zero confirmada**: suíte completa **10010 passed** (após ajustar `test_ask_e2e` ao contrato de partições).
+- **grep**: `telemetry/` = **0 arquivos com sqlite3**; total geral **270 → 113 menções** (27 arquivos).
 
 ## ⏳ Fase-8 v3 (o que resta do scrub — explícito)
 
@@ -52,6 +54,8 @@ Fase 2 (adapter) + organismo ligado (`OPENJARVIS_TRACES_BACKEND=nsgdb`, `OPENJAR
 - **(B)** `tools/storage/sqlite.py` (memory backend opcional) + `knowledge_graph` — remover ou reempacotar.
 - **(A)** leitores de bancos EXTERNOS (Apple/macOS, `db_query`, `knowledge_sql`, evals) — **permanecem por design** (não são estado do OpenJarvis).
 - **(D)** fallbacks SQLite de traces/scheduler no clone upstream — o organismo roda nsgdb; remoção do fallback = PR upstream.
+
+**grep atual (pós-v2): 113 menções / 27 arquivos** (era 270/28 no início da Fase 8; audit + telemetry já fora).
 
 ## Correções upstream honestas desta sessão (Fases 6→8)
 - nsgdb `e4e097f`, `1d6fdf0`; AETHER `3143c2c`; OpenJarvis clone `5ae615b` + F8 audit.
