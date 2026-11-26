@@ -381,3 +381,21 @@ desde a 2 · 7 e 8 no fim.
 **Gates de aceite para hardware real (não testáveis no WSL):** flash USB 32GB · boot em PC limpo · chat <3min · memória recallável · gate `tok/s` GPU real · **raiz ro + `/persist`** (estado do organismo em `/persist` — `StateDirectory=jarbas` aponta pra lá; hoje em `/var/lib/jarbas`).
 
 **Próximo passo: Fase 8** — auditoria hash-chain + telemetria JSONL → SQLite zero total.
+
+## 17. Progresso da Fase 8 — ✅ FASE-8 V1 CONCLUÍDA (2026-11-26)
+
+**Critério de aceite (honesto, não escondido):** `grep sqlite no repo = vazio` — **v1 alcança "organismo nas 4 portas sem SQLite", não a varredura completa**; documentado verbatim em `docs/F8-SQLITE-ZERO.md`.
+
+- **Auditoria hash-chain própria** ✅ — `security/audit.py` reescrito como **append-only JSONL** + Merkle próprio (`row_hash=sha256(prev|ts|type|findings|preview|action)`, `prev_hash`, `verify_chain`, lock cross-processo + releitura do tail, `fsync`, `_migrate_schema` no-op, contrato EventBus idêntico, `db_path`→`audit.jsonl`); **18/18 testes**; **sem sqlite3**.
+- **memory+traces+scheduler → nsgdb canônico no organismo** ✅ — Fase-2 adapter + `[memory] backend=nsgdb` + `OPENJARVIS_TRACES_BACKEND=nsgdb` + `OPENJARVIS_SCHEDULER_BACKEND=nsgdb`; DB próprio não-SQLite; **59 gates verdes**.
+- **Traces/scheduler/memory SQLite path removido no organismo** ✅ (no clone permanece fallback documentado).
+
+### grep sqlite status real
+`grep -riE 'sqlite3|sqlite' src/ --include=*.py`: **270 menções / 28 arquivos**. Categorias: **(A) leitores de bancos externos** (macOS Apple-*, `db_query`, `knowledge_sql`, conectores); **(B) backend opcional** (`tools/storage/sqlite`, kgraph); **(C) estado interno ainda SQLite** (`sessions`, `approval`, `agents/manager`, `digest_store`, `learning/*`, `connectors/*`, `server/session_store`, `telemetry/*`); **(D) traces/scheduler sqlite fallback mantido no clone + canonical no organismo**. `security/audit.py` removido.
+
+### Fase-8 v2 (deferido, explícito)
+1. **telemetria → JSONL particionado**: rewrite `telemetry/store.py` + `telemetry/aggregator.py` (SQL→python) + ~50 testes (`$XDG_STATE_HOME/openjarvis/telemetry/`, particição por dia);
+2. scrub **(C)** → nsgdb; remover **(B)**; `grep sqlite` = vazio exceto external + nsgdb-documented.
+
+### Entrada colateral para a Fase 7 (nota honesta, dado conteúdo compartilhado)
+P/ GPU no live-USB (Fase 7): `Inkling-2-Mini` GGUF **UD-IQ2_XXS** (`unsloth/Inkling-2-Mini-GGUF`, ~8.49GB; sem mmproj/mtp) + `llama.cpp` com `--override-tensor` (MoE do loop `blk.6..17` GPU / externos CPU) + `q8_0` KV + `-ngl 99 -fa` — RTX 3050 (Ampere SM86) não suporta FP8/NVFP4 nativo; gate `tok/s`. Bancada WSL2-CPU usa `qwen3:0.6b`.
