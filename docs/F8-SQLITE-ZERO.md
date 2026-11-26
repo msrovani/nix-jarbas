@@ -38,5 +38,20 @@ Fase 2 (adapter) + organismo ligado (`OPENJARVIS_TRACES_BACKEND=nsgdb`, `OPENJAR
 
 **Organismo JARBAS hoje: 0 SQLite nas quatro portas de estado (memory/traces/scheduler/audit)** — audit JSONL próprio, resto nsgdb, telemetria... ver v2.
 
+## ✅ Fase-8 v2 ENTREGUE (2026-11-26) — telemetria JSONL-particionada completa
+
+- **`telemetry/jsonl.py`** (novo) — partições diárias em `<db_path>.d/` (`telemetry-YYYYMMDD.jsonl`, `mining-YYYYMMDD.jsonl`), append + fsync, leitura em ordem temporal, `clear_partitions`.
+- **`telemetry/store.py`** reescrito — **zero sqlite3**: batched writes → partições diárias; interface idêntica (`record`, `record_mining_stats`, `flush`, `list_recent`, `list_recent_mining_stats`, `subscribe_to_bus`, `close`, `_fetchall` compat); **metadata continua string JSON** (compat); `iter_records()` novo (o aggregator consome).
+- **`telemetry/aggregator.py`** reescrito — **zero sqlite3**: `_safe_col`/SQL → agregação Python sobre as partições; mesmos resultados (`ModelStats`, `EngineStats`, `AggregatedStats`, `per_model_stats`, `per_engine_stats`, `top_models`, `summary` com weighted avg, `per_batch_stats`, `export_records`, `record_count`, `clear`).
+- **Testes**: `tests/telemetry/` **306 passed / 1 skipped** — 9 testes atualizados aos contratos JSONL (PRAGMA→partições, índice posicional→nome de coluna, leitor separado→aggregator próprio, close no-op idempotente, metadata string-JSON mantido).
+- **grep**: `telemetry/` = **0 arquivos com sqlite3**; total geral **270 → 261 menções** (27 arquivos, de 28).
+
+## ⏳ Fase-8 v3 (o que resta do scrub — explícito)
+
+- **(C)** ainda SQLite: `sessions/session`, `server/session_store`, `tools/approval_store`, `agents/manager`, `agents/digest_store`, `learning/optimize/store`, `learning/spec_search/.../session_store`, `connectors/{store,embedding_store,attachment_store,sync_engine}` (~10 arquivos de estado interno) → mover para nsgdb/JSONL + adaptar testes.
+- **(B)** `tools/storage/sqlite.py` (memory backend opcional) + `knowledge_graph` — remover ou reempacotar.
+- **(A)** leitores de bancos EXTERNOS (Apple/macOS, `db_query`, `knowledge_sql`, evals) — **permanecem por design** (não são estado do OpenJarvis).
+- **(D)** fallbacks SQLite de traces/scheduler no clone upstream — o organismo roda nsgdb; remoção do fallback = PR upstream.
+
 ## Correções upstream honestas desta sessão (Fases 6→8)
 - nsgdb `e4e097f`, `1d6fdf0`; AETHER `3143c2c`; OpenJarvis clone `5ae615b` + F8 audit.
