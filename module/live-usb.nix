@@ -13,9 +13,15 @@ let
     (lib.readFile ./f7-profile.sh);
 in
 {
-  services.zram-generator.swapStreams = {
-    zram0 = 8;
-    zram1 = 4;
+  # zram: swap comprimido, libera low-mem boot (settings = formato ini do zram-generator)
+  services.zram-generator = {
+    enable = true;
+    settings = {
+      zram0 = {
+        zram-size = "8G";
+        # compression-algorithm = "zstd";
+      };
+    };
   };
 
   systemd.services.jarbas-f7-profile = {

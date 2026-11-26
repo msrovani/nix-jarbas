@@ -3,6 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Fase 7 (LIVE USB 32 GB): construir ISO/live a partir do mesmo flake.
+    nixos-generators.url = "github:nix-community/nixos-generators";
+    nixos-generators.inputs.nixpkgs.follows = "nixpkgs";
     # Fase 1 (a adicionar quando o clone do OpenJarvis existir):
     #   uv2nix / pyproject-nix — empacotar o workspace uv do OpenJarvis
     # Fase 3 (a adicionar):
@@ -11,7 +14,7 @@
     #   nixos-generators ou modulo isoImage — live USB 32GB
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, nixos-generators }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
@@ -99,8 +102,9 @@
       # Boot em PC limpo → chat <3 min → memória recallável → gate tok/s.
       # Organismo completo no live (backend + aether-api + organismo);
       # user=nixos.
-      nixosConfigurations.jarvis-live = nixpkgs.lib.nixosSystem {
-        inherit system;
+      nixosConfigurations.jarvis-live = nixos-generators.nixosGenerate {
+        inherit pkgs;
+        format = "iso";
         modules = [
           ./module/organismo.nix
           ./module/services.nix

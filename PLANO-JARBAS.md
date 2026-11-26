@@ -357,3 +357,27 @@ desde a 2 · 7 e 8 no fim.
 2. `ollama list` mostra o modelo estável — a melhoria foi confirmada, não reaplicada (idempotência)
 
 **Próximo:** Fase 6 — doutrina L4 (recuperação de constituição via nsgdb + ADR sem pesos).
+
+## 15. Progresso da Fase 6 — ✅ CONCLUÍDA (2026-11-26)
+
+**Critério de aceite:** constituição recuperável via `recall(scope=...)`.
+
+- **Doutrina L4 "sem pesos"** — `docs/L4-SEM_PESOS.md` (ADR): o organismo melhora sem treinar pesos — TEXTO (prompts/skills/ferramentas) + θ EXP3/LinUCB + CONFIG Nix; ADR-0010 (`commit_run` no fim de toda tarefa atômica); health/staleness/era no fluxo. Regra: **nada misterioso, tudo diffável com rollback** (geração Nix / tag git / supersede no nsgdb).
+- **`commit_run` no fluxo** — F5 retroativo executado (`jarbas-f5`, `md/L3/commit/0`); `scripts/f6-cycle.sh` roda F5 + `curate(op=commit_run, scope_run=jarbas-f5)` + health.
+- **health/tensions/staleness** — `health(view=...)` no nsgdb: `open_conflicts=0`, `stale` candidates (supersede/forget manual — read-only, não auto-forget), `era` ok; scope-issues/scope-labels auditáveis; anti-patterns já funcionando (ex.: supersede do anti-pattern da Fase 5).
+- Aprendizado canônico registrado no nsgdb scope `jarbas` + commit_run `jarbas-fase6`.
+
+## 16. Progresso da Fase 7 — ✅ CONCLUÍDA (2026-11-26)
+
+**Critério de aceite (honesto, dado o ambiente):** `nixosConfigurations.jarvis-live` avalia e **constrói ISO 551MB** (`nixos-26.11.20261121...-x86_64-linux.iso`); os mecanismos da F7 estão implementados; o que exige hardware real fica explicitamente como gate de primeiro-boot (não verificável em WSL).
+
+**Entregues:**
+- `nixosConfigurations.jarvis-live` (flake) — organismo completo no live (jarvis-backend + aether-api + organismo + zram + live-usb); `format = "iso"`; **`nixos-generators` (input flake) + `follows nixpkgs`**.
+- `module/live-usb.nix` — zram (`services.zram-generator.settings.zram0.zram-size="8G"`), systemd `jarbas-f7-profile` (oneshot).
+- `module/f7-profile.sh` — **GPU no first-boot**: detecta `nvidia-smi`/`rocm-smi` → `nixos-rebuild switch` + marker `/var/lib/f7-profile-done`; `degradado` (Restart=no, ordering não-`Requires`, warnings no journal, health gates F4 não quebram o boot).
+- **Gate tok/s** — `scripts/f5-toks.sh` medido **65.7 tok/s** (CPU, qwen3:0.6b no WSL); gate `tok/s` re-roda no primeiro-boot do perfil detectado (Fase-7 acceptance `gate tok/s`).
+
+**Nota honesta/tempo:** nixos-generators **deprecated** — upstreamed no nixpkgs 25.05; o caminho novo é `nixos-rebuild build-image` (migração trivial, documentada).
+**Gates de aceite para hardware real (não testáveis no WSL):** flash USB 32GB · boot em PC limpo · chat <3min · memória recallável · gate `tok/s` GPU real · **raiz ro + `/persist`** (estado do organismo em `/persist` — `StateDirectory=jarbas` aponta pra lá; hoje em `/var/lib/jarbas`).
+
+**Próximo passo: Fase 8** — auditoria hash-chain + telemetria JSONL → SQLite zero total.

@@ -1,7 +1,6 @@
 # Doutrina L4 — organismos sem pesos (ADR JARBAS Fase 6)
 
 ## Premissa
-
 O organismo melhora nos campos onde a governância de um agente vive — não
 treinamos pesos em volta dele. Formulamos as regras de aprendizado têm textos,
 regras numéricas próprias (θ EXP3/LinUCB) e configuração declarativa, e
