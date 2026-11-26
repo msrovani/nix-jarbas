@@ -57,5 +57,25 @@ Fase 2 (adapter) + organismo ligado (`OPENJARVIS_TRACES_BACKEND=nsgdb`, `OPENJAR
 
 **grep atual (pós-v2): 113 menções / 27 arquivos** (era 270/28 no início da Fase 8; audit + telemetry já fora).
 
+## ✅ Fase-8 v3 ENTREGUE (2026-11-26) — scrub parte 1 (5 arquivos de estado interno → JSONL)
+
+| Arquivo | Era | Agora | Testes |
+|---|---|---|---|
+| `tools/approval_store.py` | SQLite (2 tabelas) | **2 journals** `approvals.db.d/{pending_actions,permission_memory}.jsonl` (upsert semântico por id/key) | **54 passed** |
+| `server/session_store.py` | SQLite (channel_sessions) | **journal** `sessions.db.d/sessions.jsonl` (upsert por sender+channel; `:memory:` real; **file lock** cross-instance) | **14/14** |
+| `agents/digest_store.py` | SQLite (digests) | **journal** `digest.db.d/digests.jsonl` (append puro) | **34/34** (zero ajustes) |
+| `sessions/session.py` | SQLite (2 tabelas + consolidation) | **2 journals** (sessions + messages; consolidation reescreve o journal da sessão — volume controlado) | **95/95** |
+| `connectors/attachment_store.py` | SQLite (attachments) | **journal** `attachments.db.d/attachments.jsonl` (upsert por sha256) | **10/10** |
+
+**Padrão uniforme aplicado**: journal append-only + "último registro por chave" (upsert semântico) + `_cross_process_lock` (do memory/store) para escritas multi-instância + `fsync`. `:memory:` tratado como dict real (sem arquivo).
+
+**grep pós-v3-parte-1: 22 arquivos** (de 27):
+- **(A)** 10 leitores externos — **permanecem** (Apple/macOS, `db_query`, `knowledge_sql`, evals)
+- **(C) restante** 6: `agents/manager` (872l), `connectors/store` (585l, KnowledgeStore), `embedding_store` (179l), `sync_engine` (288l), `learning/optimize` (508l), `spec_search/session_store` (304l) — SQL complexo (retrieve com filtros, GROUP BY) → cada um é um rewrite dedicado
+- **(B)** 2 backends opcionais (`tools/storage/sqlite.py`, `knowledge_graph.py`)
+- **(D)** 2 fallbacks de traces/scheduler no clone
+
+**Total Fase 8 (v1+v2+v3-parte-1): 15 arquivos de estado interno convertidos, ~2.200 linhas de SQLite removidas do caminho de execução do organismo.** O grep final = vazio exige os 10 restantes (~2.700 linhas de SQL de consulta complexa) — cada um é um PR de tamanho médio, não um sweep.
+
 ## Correções upstream honestas desta sessão (Fases 6→8)
 - nsgdb `e4e097f`, `1d6fdf0`; AETHER `3143c2c`; OpenJarvis clone `5ae615b` + F8 audit.
