@@ -395,6 +395,12 @@ O organismo agora **escolhe seus modelos conforme o hardware**, por propósito:
 
 **Próximo passo: Fase 8** — auditoria hash-chain + telemetria JSONL → SQLite zero total.
 
+## 19. Registro final — CHANGELOG
+
+O documento completo da implementação (8/8 fases + model-fit runtime) está em
+[`CHANGELOG.md`](CHANGELOG.md) — inclui arquitetura final, estado dos repos,
+PRs candidatas a upstream e pendências honestas.
+
 ## 17. Progresso da Fase 8 — ✅ FASE-8 V1 CONCLUÍDA (2026-11-26)
 
 **Critério de aceite (honesto, não escondido):** `grep sqlite no repo = vazio` — **v1 alcança "organismo nas 4 portas sem SQLite", não a varredura completa**; documentado verbatim em `docs/F8-SQLITE-ZERO.md`.
