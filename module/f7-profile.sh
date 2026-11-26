@@ -34,5 +34,15 @@ case "$detected" in
     ;;
 esac
 
+# model-fit runtime: llmfit perfila o HW e escolhe o melhor modelo
+# (catálogo + score + tps estimado); registra no nsgdb; --apply puxa.
+if [ -x /etc/jarbas/jarbas-model-fit ]; then
+  echo "[f7] model-fit (llmfit)..."
+  /etc/jarbas/jarbas-model-fit --apply 2>&1 | tail -5 || \
+    echo "[f7] model-fit indisponível (degradado: segue)"
+else
+  echo "[f7] model-fit wrapper ausente — pulado (degradado: qwen3:0.6b default)"
+fi
+
 touch "$marker"
 echo "[f7] perfil do organismo marcado: $detected"

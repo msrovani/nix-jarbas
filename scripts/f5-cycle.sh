@@ -24,6 +24,14 @@ echo "=== 3. PÓS-MÉTRICA (modelo padrão + backend) ==="
 nix develop --command bash -c 'cd OpenJarvis && ollama list | grep qwen3' 2>&1 | tail -1
 curl -s -m 5 http://127.0.0.1:8000/health; echo
 
+echo ""
+echo "=== 3b. MODEL-FIT (llmfit: melhor modelo p/ o HW atual) ==="
+nix develop --command bash -c '
+export PATH="/home/nixos/.local/bin:$PATH"
+cd OpenJarvis
+uv run python ../scripts/f7-model-fit.py 2>&1 | tail -5
+' 2>&1 | grep -v "^┌\|^│\|^└"
+
 cat > "$HOME/.cache/f5-cycle-metrics.json" <<EOF
 {
   "cycle_id": "$CYCLE_ID",

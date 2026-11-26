@@ -36,6 +36,9 @@
   services.jarbas-openjarvis.enable = true;
   # Fase 3: AETHER api (:8100) — roteamento aprendido (I3)
   services.aether-api.enable = true;
+  # Fase 7: llmfit (binário manylinux via uv tool) — model-fit p/ o HW
+  programs.nix-ld.enable = true;
+  programs.nix-ld.libraries = with pkgs; [ stdenv.cc.cc.lib zlib ];
 
   system.stateVersion = "26.05";
 }
