@@ -36,7 +36,9 @@ else { Write-Host "Nix nao encontrado dentro do NixOS" -ForegroundColor Red; exi
 
 # 5. Avalia o flake do JARBAS dentro do NixOS
 Write-Host "Avaliando flake.nix ..." -ForegroundColor Cyan
-$mnt = "/mnt/c/Users/msrov/Documents/JARBAS"
+# W2-10: raiz do repo derivada do proprio script (sem caminho hardcoded).
+$repoPosix = $repo -replace '\\', '/'
+$mnt = "/mnt/" + $repoPosix.Substring(0, 1).ToLowerInvariant() + $repoPosix.Substring(2)
 $check = & wsl.exe -d NixOS -- bash -lc "cd $mnt && nix flake check 2>&1" | Out-String
 if ($LASTEXITCODE -eq 0) {
     Write-Host "OK: nix flake check verde" -ForegroundColor Green

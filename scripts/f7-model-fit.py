@@ -4,9 +4,12 @@
 O organismo precisa de modelos DIFERENTES para funções diferentes. Usa
 `llmfit recommend --json` (contrato estável) e escolhe o top de cada
 categoria útil, medindo: score, tps estimado, tamanho de DOWNLOAD
-(disk_size_gb) e memória. Registro por propósito no nsgdb
-(key=model-fit/<propósito>, supersede) — continuidade de memória,
-conhecimento e contexto entre ciclos.
+(disk_size_gb) e memória.
+
+Este script é o **único escritor** do registry versionado `model-fit/*` no
+nsgdb (key=model-fit/<propósito>, if_exists=supersede). O runtime
+`jarbas-intelligence.py` apenas CONSOME este registry — o ping-pong de
+escrita supersede entre os dois scripts foi removido (W2-13).
 
 Propósitos do JARBAS:
   geral  → Chat/General      (chat do organismo)      ollama: qwen3:0.6b
@@ -24,7 +27,7 @@ import os
 import subprocess
 import sys
 import urllib.request
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 LLMFIT = os.environ.get("LLMFIT_BIN", "/home/nixos/.local/bin/llmfit")
 NSGDB_BIN = os.environ.get(
@@ -34,20 +37,174 @@ NSGDB_BIN = os.environ.get(
 NSGDB_DB = os.environ.get("OPENJARVIS_NSGDB_DB", "/var/lib/jarbas/nsgdb/memory.db")
 OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 
+# ── registry model-fit versionado (única fonte de verdade) ──────────────────
+REGISTRY_SCHEMA = 2
+REGISTRY_SCOPE = "jarbas"
+REGISTRY_PREFIX = "model-fit/"
+REGISTRY_INDEX_KEY = "model-fit/indice"
+
 # propósito → (categorias llmfit, modelo ollama atual p/ esse propósito)
 PURPOSES: Dict[str, Dict[str, Any]] = {
     "geral":  {"cats": {"Chat", "General"},
-               "ollama_atual": "qwen3:0.6b"},
+                "ollama_atual": "qwen3:0.6b"},
     "visao":  {"cats": {"Multimodal"},
-               "ollama_atual": None},
+                "ollama_atual": None},
     "emb":    {"cats": {"Embedding"},
-               "ollama_atual": "nomic-embed-text"},
+                "ollama_atual": "nomic-embed-text"},
     "reason": {"cats": {"Reasoning"},
-               "ollama_atual": "qwen3:0.6b"},
+                "ollama_atual": "qwen3:0.6b"},
     "codigo": {"cats": {"Coding"},
-               "ollama_atual": None},
+                "ollama_atual": None},
 }
 ALL_CATS = set().union(*[v["cats"] for v in PURPOSES.values()])
+
+
+def registry_key(purpose: str) -> str:
+    """Key canônica do registry para um propósito."""
+    return f"{REGISTRY_PREFIX}{purpose}"
+
+
+def build_record(
+    purpose: str,
+    spec: Dict[str, Any],
+    chosen: Optional[Dict[str, Any]],
+    hw: Dict[str, Any],
+    served: List[str],
+    action: str,
+) -> Dict[str, Any]:
+    """Monta o registro versionado — um único esquema para ambos os scripts."""
+    return {
+        "schema": REGISTRY_SCHEMA,
+        "purpose": purpose,
+        "categorias": sorted(spec["cats"]),
+        "llmfit": (
+            {
+                "name": chosen.get("name"),
+                "score": chosen.get("score"),
+                "estimated_tps": chosen.get("estimated_tps"),
+                "best_quant": chosen.get("best_quant"),
+                "memory_required_gb": chosen.get("memory_required_gb"),
+                "disk_size_gb": chosen.get("disk_size_gb"),
+                "usable_context": chosen.get("usable_context"),
+                "fit_level": chosen.get("fit_level"),
+                "is_moe": chosen.get("is_moe"),
+            }
+            if chosen
+            else None
+        ),
+        "ollama_atual": spec.get("ollama_atual"),
+        "ollama_served": list(served),
+        "hardware": dict(hw),
+        "action": action,
+    }
+
+
+def normalise_record(record: Any) -> Optional[Dict[str, Any]]:
+    """Aceita registros v1 (chaves em português) e o schema atual."""
+    if not isinstance(record, dict):
+        return None
+    purpose = record.get("purpose") or record.get("propósito")
+    if not purpose:
+        return None
+    llmfit_raw = (
+        record.get("llmfit")
+        or record.get("llmfit_recomendado")
+        or record.get("llmfit_recommended")
+        or {}
+    )
+    if not isinstance(llmfit_raw, dict):
+        llmfit_raw = {}
+    return {
+        "schema": record.get("schema", 1),
+        "purpose": purpose,
+        "chosen": record.get("escolhido") or llmfit_raw.get("name"),
+        "llmfit": {
+            "name": llmfit_raw.get("name"),
+            "score": llmfit_raw.get("score"),
+            "estimated_tps": (
+                llmfit_raw.get("estimated_tps")
+                or llmfit_raw.get("tps_est")
+            ),
+            "disk_size_gb": (
+                llmfit_raw.get("disk_size_gb")
+                or llmfit_raw.get("download_gb")
+            ),
+        },
+        "action": record.get("action"),
+        "keep_alive": record.get("keep_alive_policy"),
+        "hardware": record.get("hardware") or record.get("hw") or {},
+        "raw": record,
+    }
+
+
+def read_registry(client: Any, purpose: str) -> Optional[Dict[str, Any]]:
+    """CONSUMO do registry: lê `model-fit/<purpose>` via recall no nsgdb."""
+    result = client.call_tool(
+        "recall",
+        {
+            "scope": REGISTRY_SCOPE,
+            "entities": ["model-fit", f"proposito/{purpose}"],
+            "query": f"model-fit {purpose}",
+            "k": 5,
+            "format": "json",
+        },
+    )
+    hits = ((result or {}).get("structuredContent") or {}).get("hits", [])
+    for hit in hits:
+        key = str(hit.get("key") or "")
+        if not (
+            key.startswith(f"md/L3/{REGISTRY_PREFIX}")
+            or key.startswith(REGISTRY_PREFIX)
+        ):
+            continue
+        try:
+            record = json.loads(hit.get("text") or "{}")
+        except (TypeError, ValueError):
+            continue
+        normalised = normalise_record(record)
+        if normalised is not None and normalised["purpose"] == purpose:
+            return normalised
+    return None
+
+
+def write_registry(client: Any, purpose: str, record: Dict[str, Any]) -> None:
+    """ÚNICO ponto de escrita supersede do registry model-fit."""
+    client.call_tool(
+        "remember",
+        {
+            "text": json.dumps(record, ensure_ascii=False),
+            "type": "json",
+            "author": "system",
+            "layer": "L3",
+            "key": registry_key(purpose),
+            "scope": REGISTRY_SCOPE,
+            "entities": ["model-fit", f"proposito/{purpose}"],
+            "if_exists": "supersede",  # continuidade: histórico fica no nsgdb
+        },
+    )
+
+
+def write_index(client: Any, purposes: List[str], hw: Dict[str, Any]) -> None:
+    """Índice leve para recall (escrito apenas pelo produtor do registry)."""
+    client.call_tool(
+        "remember",
+        {
+            "text": (
+                f"Model registry JARBAS schema v{REGISTRY_SCHEMA}: propósitos "
+                f"{sorted(purposes)} — keys model-fit/<propósito> "
+                f"(supersede por ciclo), entities proposito/<p>; "
+                f"HW {hw.get('cpu')} ram {hw.get('ram_gb')}GB "
+                f"backend {hw.get('backend')}"
+            ),
+            "type": "text",
+            "author": "system",
+            "layer": "L3",
+            "key": REGISTRY_INDEX_KEY,
+            "scope": REGISTRY_SCOPE,
+            "entities": ["model-fit"],
+            "if_exists": "supersede",
+        },
+    )
 
 
 def llmfit_recommend() -> Dict[str, Any]:
@@ -121,7 +278,7 @@ def main() -> int:
 
     transport = StdioTransport([NSGDB_BIN], env={
         "NEURAL_SGDB_DB": NSGDB_DB,
-        "NEURAL_SGDB_DEFAULT_SCOPE": "jarbas",
+        "NEURAL_SGDB_DEFAULT_SCOPE": REGISTRY_SCOPE,
     })
     client = MCPClient(transport)
     client.initialize()
@@ -143,51 +300,17 @@ def main() -> int:
         action = "ja-presente" if served_for_purpose else (
             "pull-aplicado" if apply and ollama_pull(name) else
             "pull-falhou" if apply else "pull-pendente")
-        record = {
-            "propósito": purpose,
-            "categorias": sorted(spec["cats"]),
-            "llmfit_recomendado": {
-                "name": name, "score": chosen["score"],
-                "tps_est": chosen["estimated_tps"],
-                "quant": chosen.get("best_quant"),
-                "mem_gb": chosen["memory_required_gb"],
-                "download_gb": chosen.get("disk_size_gb"),
-                "ctx_usable": chosen.get("usable_context"),
-                "fit": chosen["fit_level"], "is_moe": chosen.get("is_moe"),
-            },
-            "ollama_atual": spec["ollama_atual"],
-            "ollama_served": served,
-            "hw": hw,
-            "action": action,
-        }
-        client.call_tool("remember", {
-            "text": json.dumps(record, ensure_ascii=False),
-            "type": "json",
-            "author": "system",
-            "layer": "L3",
-            "key": f"model-fit/{purpose}",
-            "scope": "jarbas",
-            "entities": ["model-fit", f"proposito/{purpose}"],
-            "if_exists": "supersede",  # continuidade: histórico fica no nsgdb
-        })
+        write_registry(
+            client,
+            purpose,
+            build_record(purpose, spec, chosen, hw, served, action),
+        )
         print(f"[{purpose}] {resumo(chosen)} | ação={action}")
 
     # índice do registry (continuidade de contexto para recall)
-    client.call_tool("remember", {
-        "text": (f"Model registry JARBAS: propósitos {sorted(purposes)} — "
-                 f"keys model-fit/<propósito> (supersede por ciclo), "
-                 f"entities proposito/<p>; HW {hw['cpu']} ram {hw['ram_gb']}GB "
-                 f"backend {hw['backend']}"),
-        "type": "text",
-        "author": "system",
-        "layer": "L3",
-        "key": "model-fit/indice",
-        "scope": "jarbas",
-        "entities": ["model-fit"],
-        "if_exists": "supersede",
-    })
+    write_index(client, list(purposes), hw)
     transport.close()
-    print("nsgdb: registry model-fit/* atualizado (supersede por propósito)")
+    print(f"nsgdb: registry model-fit/* v{REGISTRY_SCHEMA} atualizado (supersede por propósito)")
     return 0
 
 

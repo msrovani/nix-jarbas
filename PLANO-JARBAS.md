@@ -18,9 +18,23 @@
 | O humano tem a última palavra | `forget` exige autoridade ≥128 | `hold` → HITL; 255 só humano | `nixos-rebuild` pode exigir confirmação |
 | Memória é dado, não instrução | doutrina nsgdb | ADR-003 | — |
 
-**Papéis:** NixOS = corpo · OpenJarvis = córtex (LLM, lento) · AETHER = cerebelo/reflexo
-(sem LLM, <200 ms) · nsgdb = hipocampo (memória governada) · issues do OpenJarvis =
-sistema imunológico (gates executáveis).
+**Papéis (mandato 2.0 — o AETHER *é* a inteligência; o LLM é borda/tool cara):**
+
+| Camada | Papel | O que faz | O que **não** faz |
+|---|---|---|---|
+| **NixOS** | corpo | mecanismo declarativo, geração + rollback, gates de build | decidir |
+| **AETHER** | **inteligência** (equivalente a modelo) | decide `act/cite/propose/abstain`, certifica, abstém, lembra pelo nsgdb, executa tomadas com allowlist; turno <200 ms | next-token / prosa livre sem fonte |
+| **OpenJarvis** | sistema nervoso + membros | canais, conectores, tools, host MCP; o turno entra e sai por ele | ser o lugar da **decisão** |
+| **LLM** | **borda / tool cara (opt-in)** | reescrever prosa ancorada (`T-LLM`, P2-gated) e raciocínio sob demanda via EFE | ser o **motor**, fixar autoridade, falar sem `fonte` |
+| **nsgdb** | hipocampo | memória governada (L2/L3, supersede, TTL, escopo) | instruir |
+| **issues do OpenJarvis** | sistema imunológico | gates executáveis por arquivo | — |
+
+**Mudança de mandato (2026-11-29):** o papel de "córtex" **sai** do LLM e **migra** para o
+AETHER. O OpenJarvis deixa de ser o cérebro e passa a ser corpo/integração; o modelo que
+hoje ocupa o `default_model` vira **tool cara** — convocada quando a borda precisa de
+linguagem, nunca o caminho da decisão. Isso corrige duas linhas antigas: "AETHER =
+cerebelo sem LLM" (ele não é só reflexo, e abstém com evidência estruturada) e
+"OpenJarvis = córtex" (ele não decide mais nada sozinho).
 
 ---
 
@@ -30,7 +44,7 @@ sistema imunológico (gates executáveis).
 |---|---|---|---|
 | **I1** | OpenJarvis ⇄ nsgdb | **MCP** (`src/openjarvis/mcp/` ↔ servidor MCP do nsgdb) | Memory backend + TraceStore + Scheduler (substitui SQLite) |
 | **I2** | nsgdb → OpenJarvis | **`recall(path=*)` + `curate(set_trigger)`** | Editar um arquivo injeta regras/issues daquele caminho |
-| **I3** | OpenJarvis ⇄ AETHER | **HTTP** `POST /v1/aether/agent` (RouterPolicy) + `LanguagePort` → engine OJ | Roteamento aprendido (OJ→AETHER); LLM como tool cara escolhida por EFE (AETHER→OJ) |
+| **I3** | OpenJarvis ⇄ AETHER | **HTTP** `POST /v1/chat/completions` (dialeto OpenAI, `model: aether-local`) → `choices[0].message.content` + `x_aether.contract` · **MCP** `mcp.call`/`mcp.list` (`servidor.tool` allowlisted) para tools/conectores do OJ | Turno completo (`system` + histórico) ⇒ decisão, certificado e abstenção do AETHER; as conexões do OJ viram **tomadas**; LLM entra só como `T-LLM` opt-in (reescrita ancorada, P2-gated) ou tool cara por EFE |
 | **I4** | AETHER → nsgdb | já existe (`docs/SGDB_INTEGRATION.md`, T2, outbox) | Learner persiste política versionada; `recall→phase` alimenta o planner |
 | **I5** | aether-governor → NixOS | telemetria 60 Hz → trace → recompensa → proposta de config | O corpo sente a si mesmo e se reconfigura |
 
@@ -46,7 +60,26 @@ interação → EventBus → TraceCollector → nsgdb L2 (episódio)
 ```
 
 **Singularidade das portas:** mutação só via `nixos-rebuild` · aprendizado só via
-`commit_run` · decisão só via planner AETHER · conhecimento só via nsgdb.
+`commit_run` · **decisão e fala só via AETHER** (T-NL-OUT; o LLM é borda opt-in, nunca
+voz própria) · conhecimento só via nsgdb.
+
+**I3 em detalhe (contrato do turno).** O engine do OJ deixa de mandar `{"query"}` em
+`/v1/aether/agent` (isso era `Task::Memory`, recall, não chat) e passa a mandar as
+`messages` inteiras no dialeto OpenAI. O AETHER devolve:
+
+```text
+choices[0].message.content   → prosa certificada ou "não sei" (abstenção calibrada)
+finish_reason                → "stop" (content_filter só com aether.legacy_finish=true)
+x_aether.contract            → {schema: aether.contract/1, action, authority, support,
+                                certificate, sources, tomadas[], abstain}
+x_aether.t_llm               → {enabled, backend} — diz se a borda LLM foi usada
+```
+
+`model` aceita `aether-local` (alias) e o id canônico; `/v1/models` lista os dois. O
+`health()` do engine usa cache e **não derruba o pool** (usa `_disabled`): falha do
+AETHER volta para o Ollama pelo breaker, não mata o OpenJarvis. Persona/SOUL viaja no
+`system` e alimenta **só** a borda de linguagem — o gatilho e a autoridade continuam
+vindo da última mensagem `user`.
 
 ---
 
@@ -73,13 +106,42 @@ interação → EventBus → TraceCollector → nsgdb L2 (episódio)
    - Se um dia for preciso: pipeline **offline separado** (LoRA externa) entra como
      artefato de modelo com tag, passando pela quarentena — **fora do loop, dentro da governança**
 
-4. **AETHER — mandato restrito e kill-criteria:**
-   - Só **roteia** (espaço ~10 tools/especialistas; os 205 átomos de demo não afetam o router)
-   - Conhecimento vem do nsgdb (AETHER pergunta, hipocampo responde)
+4. **AETHER — a inteligência do organismo (mandato 2.0) e kill-criteria:**
+   - **Decide** (`act / cite / propose / abstain`), **certifica** e **abstém**: é o
+     equivalente a modelo do OpenJarvis. O LLM não decide nada.
+   - **Roteia** especialistas e tomadas (allowlist por objetivo; os 205 átomos de demo não
+     afetam o router) e executa tools por `mcp.call` sob disjuntor/ledger/escopo.
+   - **Conhecimento** vem do nsgdb (AETHER pergunta, hipocampo responde).
+   - **Linguagem:** template extrativo por default; `T-LLM` (sidecar LLM) é **opt-in**
+     (`AETHER_LLM=1`) e só reescreve prosa **ancorada** — juíz P2 exige slots + `fonte=`,
+     autoridade fica em quarentena e P2 rejeitou → template. É **tool cara**, não córtex:
+     custo e latência aparecem no certificado/turno.
    - **Circuit-breaker:** abaixo da baseline heurística em N episódios → degrada para
      fallback OJ + flag; persistir → vira opt-in
    - **Kill-criteria global:** 2 ciclos de gate vermelho → substrato removido
-   - Fallback heurístico do OJ é **permanente** (abstain ≠ quebra)
+   - Fallback heurístico do OJ é **permanente** (abstain ≠ quebra); `AETHER_LLM` e
+     `AETHER_MCP` desligam as bordas sem tocar no núcleo.
+
+   **Sanção do flip do `default_model` (`ollama/<modelo>` → `aether-local`).** Como o
+   AETHER passa a ser a inteligência, o flip **não** é decisão de conveniência: exige
+   janela de **shadow de 2 semanas** (declarada, ledger contínuo) com **todos** os
+   critérios abaixo verdes, e a aprovação é **HITL (255)** — medição sozinha não flipa.
+   Rollback é **1 linha**: `default_model` de volta ao Ollama (ou `--engine ollama` no
+   console); o breaker para o Ollama é permanente.
+
+   | Critério | Limite | Medição |
+   |---|---|---|
+   | taxa de fallback AETHER→Ollama | ≤30% dos turnos | ledger do OJ (`edge`/`_disabled`) |
+   | p99 do turno AETHER (próprio) | ≤200 ms no host do live USB | métricas do AETHER (`f5-toks` como âncora de host) |
+   | `act` sem HITL | 0 | ledger `hitl_*` |
+   | fala sem certificado | 0 (todo turno traz `x_aether.contract.certificate`) | contrato por turno |
+   | abstenção honesta | 100% dos `abstain` com razão tipada; 0 “não sei” mascarando erro | ledger + amostra auditada |
+   | custo da borda LLM | `T-LLM` ≤20% dos turnos (orçamento declarado) e **sempre** com fallback template | `x_aether.t_llm` / `nl_out_backend` |
+   | persona preservada | SOUL/persona chega pelo `system` sem perda vs. Ollama | diff de 20 turnos fixos |
+
+   Critério reprovado ⇒ **não flipa** (o OJ continua no Ollama). Reprovado **depois** do
+   flip ⇒ rollback imediato + registro do porquê no nsgdb (`model-fit/<propósito>`,
+   supersede por ciclo), para que o próximo ciclo não repita o mesmo erro.
 
 5. **Quarentena LLM com verificação mecânica:**
    ```
@@ -128,7 +190,7 @@ interação → EventBus → TraceCollector → nsgdb L2 (episódio)
 | **Live USB 32 GB** | raiz squashfs `ro` (nunca escreve) + `/persist` ~28,5 GB: modelos 8–10 GB, nsgdb+traces ≤2 GB (TTL/`decay`), AETHER <100 MB, workspace ~16 GB · `tmpfs` em `/tmp` e `/var/log` · **zram** no lugar de swap em disco (zero escrita USB) · modo degradado declarado se persist ausente (efêmero + aviso no `jarvis doctor`) · qwen3:1.5b no store da ISO p/ offline · gravação `dd`/Rufus DD mode + checksum |
 | **GRPO fora** | ver §3.3 — fronteira ADR + "pesos textuais" + pipeline offline opcional |
 | **WSL2+CUDA** | ver §3.2 — eliminado: dev=CPU, runtime=USB com gate `tok/s` |
-| **AETHER 205 átomos** | ver §3.4 — mandato=roteamento + nsgdb como conhecimento + circuit-breaker |
+| **AETHER 205 átomos** | ver §3.4 — mandato=**inteligência** (decide/certifica/abstém; LLM é borda) + nsgdb como conhecimento + circuit-breaker |
 | **LLM não confiável** | ver §3.5 — schema→citação→60–128→verificação mecânica (ações) / 2 fontes (fatos) / 255=HITL |
 | **4 substratos = 4 superfícies** | só 2 protocolos (MCP+HTTP) · 1 flake, 1 lock, 1 CI · mandato único por substrato · **kill-criteria: 2 ciclos vermelhos → remove** |
 
@@ -145,7 +207,7 @@ sem GPU → CPU · sem persist → modo degradado · sem LLM → abstenção.
 | **0** | NixOS no WSL2 + flake base (`ollama-cpu`) | `nix develop` + `ollama serve` + rollback de geração testado |
 | **1** | Clone OpenJarvis + uv2nix + patches XDG/`JARVIS_HOME` + units systemd | pytest verde; `jarvis gui` via systemd; zero caminho hardcoded |
 | **2** | nsgdb adapter único (memory+traces+scheduler) + verificação backend nsgdb | **#1074/#1189** resolvidas com gate; fato→supersede→recall OK |
-| **3** | AETHER RouterPolicy + circuit-breaker vs baseline | loop trace→nsgdb→EXP3→roteamento fechado; **#1332** via executor |
+| **3** | AETHER como engine do OJ (I3: `chat/completions` + `x_aether.contract`) + circuit-breaker vs baseline | loop trace→nsgdb→EXP3→roteamento fechado; **#1332** via executor; contrato lido pelo engine; flip do `default_model` **só** sob a sanção do §3.4 |
 | **4** | Issues → gates + `recall(path=*)` por arquivo | 13 anticorpos verdes; editar o arquivo certo injeta a regra certa |
 | **5** | Auto-melhoria: quarentena → `flake check`+gates → geração → pós-métrica | 1 melhoria real do SO aplicada e validada pelo organismo |
 | **6** | Doutrina L4: ADR "sem pesos" + `commit_run` + health/tensions no fluxo | constituição recuperável via `recall(scope=...)` |
@@ -380,27 +442,6 @@ desde a 2 · 7 e 8 no fim.
 **Nota honesta/tempo:** nixos-generators **deprecated** — upstreamed no nixpkgs 25.05; o caminho novo é `nixos-rebuild build-image` (migração trivial, documentada).
 **Gates de aceite para hardware real (não testáveis no WSL):** flash USB 32GB · boot em PC limpo · chat <3min · memória recallável · gate `tok/s` GPU real · **raiz ro + `/persist`** (estado do organismo em `/persist` — `StateDirectory=jarbas` aponta pra lá; hoje em `/var/lib/jarbas`).
 
-## 18. Model-fit runtime — a inteligência escolhida por função (2026-11-26)
-
-O organismo agora **escolhe seus modelos conforme o hardware**, por propósito:
-`geral` (Chat/General) · `visao` (Multimodal) · `emb` (Embedding) · `reason` (Reasoning) · `codigo` (Coding).
-
-- **`scripts/f7-model-fit.py`** — 1 chamada `llmfit recommend --json` (contrato estável) → top por categoria (score desc, fit compatível) → mede **score · tps estimado · best_quant · memória · tamanho de download · contexto útil** → compara com o que o ollama serve por propósito → registra **`key=model-fit/<propósito>` no nsgdb (supersede por ciclo)** — continuidade de memória/conhecimento/contexto (recall por `entities=proposito/<p>`).
-- **First-boot do live USB** (`f7-profile.sh` → `/etc/jarbas/jarbas-model-fit --apply`): perfila o HW (GPU/CPU via nvidia-smi/rocm-smi + llmfit), puxa o vencedor de cada propósito.
-- **Ciclo F5 (etapa 3b)**: re-fit a cada ciclo — HW mudou? A melhoria entra na quarentena do ciclo.
-- **Gate**: modelo servido == recomendado; `tok/s` real (f5-toks) vs `estimated_tps` do llmfit.
-- **`nix-ld` declarado** (binários manylinux × NixOS); llmfit via `uv tool` (ou `uvx` no live).
-- Probe real (WSL, CPU-only, 7.61GB): `geral`→Llama-3.3-Tiny-Instruct-boolq (0.08GB download, ctx 131k); `emb`→mamba3 (0.5GB); visão/reason/codigo sem candidato compatível neste HW (registrado como estado).
-- **Nota honesta**: o ranking do llmfit pode preferir modelos pequenos/estranhos em CPU fraca — o **pull é opt-in** (`--apply`); o recall do histórico (supersede) mantém o porquê de cada troca.
-
-**Próximo passo: Fase 8** — auditoria hash-chain + telemetria JSONL → SQLite zero total.
-
-## 19. Registro final — CHANGELOG
-
-O documento completo da implementação (8/8 fases + model-fit runtime) está em
-[`CHANGELOG.md`](CHANGELOG.md) — inclui arquitetura final, estado dos repos,
-PRs candidatas a upstream e pendências honestas.
-
 ## 17. Progresso da Fase 8 — ✅ FASE-8 V1 CONCLUÍDA (2026-11-26)
 
 **Critério de aceite (honesto, não escondido):** `grep sqlite no repo = vazio` — **v1 alcança "organismo nas 4 portas sem SQLite", não a varredura completa**; documentado verbatim em `docs/F8-SQLITE-ZERO.md`.
@@ -418,3 +459,29 @@ PRs candidatas a upstream e pendências honestas.
 
 ### Entrada colateral para a Fase 7 (nota honesta, dado conteúdo compartilhado)
 P/ GPU no live-USB (Fase 7): `Inkling-2-Mini` GGUF **UD-IQ2_XXS** (`unsloth/Inkling-2-Mini-GGUF`, ~8.49GB; sem mmproj/mtp) + `llama.cpp` com `--override-tensor` (MoE do loop `blk.6..17` GPU / externos CPU) + `q8_0` KV + `-ngl 99 -fa` — RTX 3050 (Ampere SM86) não suporta FP8/NVFP4 nativo; gate `tok/s`. Bancada WSL2-CPU usa `qwen3:0.6b`.
+
+## 18. Model-fit runtime — as tools de borda escolhidas por função (2026-11-26)
+
+O organismo agora **escolhe seus modelos conforme o hardware**, por propósito:
+`geral` (Chat/General) · `visao` (Multimodal) · `emb` (Embedding) · `reason` (Reasoning) · `codigo` (Coding).
+
+> **Mandato (2026-11-29):** estes modelos são **tools de borda** (linguagem, embeddings,
+> visão, raciocínio sob demanda), não a inteligência do organismo. Depois do flip do
+> §3.4, o `default_model` do chat aponta para o AETHER (`aether-local`) e o modelo Ollama
+> escolhido aqui continua como **fallback do breaker** e como backend da borda `T-LLM`.
+
+- **`scripts/f7-model-fit.py`** — 1 chamada `llmfit recommend --json` (contrato estável) → top por categoria (score desc, fit compatível) → mede **score · tps estimado · best_quant · memória · tamanho de download · contexto útil** → compara com o que o ollama serve por propósito → registra **`key=model-fit/<propósito>` no nsgdb (supersede por ciclo)** — continuidade de memória/conhecimento/contexto (recall por `entities=proposito/<p>`).
+- **First-boot do live USB** (`f7-profile.sh` → `/etc/jarbas/jarbas-model-fit --apply`): perfila o HW (GPU/CPU via nvidia-smi/rocm-smi + llmfit), puxa o vencedor de cada propósito.
+- **Ciclo F5 (etapa 3b)**: re-fit a cada ciclo — HW mudou? A melhoria entra na quarentena do ciclo.
+- **Gate**: modelo servido == recomendado; `tok/s` real (f5-toks) vs `estimated_tps` do llmfit.
+- **`nix-ld` declarado** (binários manylinux × NixOS); llmfit via `uv tool` (ou `uvx` no live).
+- Probe real (WSL, CPU-only, 7.61GB): `geral`→Llama-3.3-Tiny-Instruct-boolq (0.08GB download, ctx 131k); `emb`→mamba3 (0.5GB); visão/reason/codigo sem candidato compatível neste HW (registrado como estado).
+- **Nota honesta**: o ranking do llmfit pode preferir modelos pequenos/estranhos em CPU fraca — o **pull é opt-in** (`--apply`); o recall do histórico (supersede) mantém o porquê de cada troca.
+
+**Próximo passo: Fase 8** — auditoria hash-chain + telemetria JSONL → SQLite zero total.
+
+## 19. Registro final — CHANGELOG
+
+O documento completo da implementação (8/8 fases + model-fit runtime) está em
+[`CHANGELOG.md`](CHANGELOG.md) — inclui arquitetura final, estado dos repos,
+PRs candidatas a upstream e pendências honestas.

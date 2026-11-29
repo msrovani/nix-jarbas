@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
+# W2-10: zero caminho hardcoded — raizes derivadas do diretorio do script.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JARBAS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+AETHER_DIR="${AETHER_DIR:-$JARBAS_ROOT/../AETHER}"
+AETHER_API_BIN="${AETHER_API_BIN:-$AETHER_DIR/target/release/aether-api}"
+NSGDB_DIR="${NSGDB_DIR:-$JARBAS_ROOT/../neural-sgdb}"
+NSGDB_BIN="${NSGDB_BIN:-$NSGDB_DIR/target/mcp-release/release/examples/mcp_server}"
+
 # Fase 3 — loop I3 completo: seed → query via OJ (aether-local) → sem LLM → trace
 set -u
 echo "=== 1. parar aether-api (soltar o arquivo sgdb p/ seed) ==="
 systemctl stop aether-api
 sleep 2
 echo "=== 2. seed de fatos textuais na visão sgdb do AETHER ==="
-cd /mnt/c/Users/msrov/Documents/JARBAS && nix develop --command bash -c 'cd OpenJarvis && OPENJARVIS_NSGDB_BIN=/mnt/c/Users/msrov/Documents/neural-sgdb/target/mcp-release/release/examples/mcp_server uv run python ../scripts/f3-seed-aether.py' 2>&1 | tail -2
+cd "$JARBAS_ROOT" && OPENJARVIS_NSGDB_BIN="$NSGDB_BIN" nix develop --command bash -c 'cd OpenJarvis && uv run python ../scripts/f3-seed-aether.py' 2>&1 | tail -2
 echo "=== 3. subir aether-api ==="
 systemctl start aether-api
 sleep 3

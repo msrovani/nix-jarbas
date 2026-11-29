@@ -1,6 +1,11 @@
 # Fase 0 — validação do ambiente JARBAS
 # Uso: .\scripts\f0-check.ps1
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
+# W2-10: zero caminho hardcoded — converte a raiz do repo (Windows) para WSL.
+$repo = Split-Path $PSScriptRoot -Parent
+$repoPosix = $repo -replace '\\', '/'
+$mnt = "/mnt/" + $repoPosix.Substring(0, 1).ToLowerInvariant() + $repoPosix.Substring(2)
+$script:total = 0
 $pass = 0; $fail = 0
 function Check([string]$name, [bool]$ok, [string]$hint = "") {
     $script:total++
@@ -36,8 +41,7 @@ Check "Nix dentro do NixOS" ($nixVer -match "nix") "instale com: sh <(curl -L ht
 $flakePath = Join-Path (Split-Path $PSScriptRoot -Parent) "flake.nix"
 Check "flake.nix existe" (Test-Path $flakePath)
 if ($hasNixOS -and (Test-Path $flakePath)) {
-    $repo = Split-Path $PSScriptRoot -Parent
-    $check = & wsl.exe -d NixOS -- bash -lc "cd /mnt/c/Users/msrov/Documents/JARBAS && nix flake check 2>&1" | Out-String
+    $check = & wsl.exe -d NixOS -- bash -lc "cd '$mnt' && nix flake check 2>&1" | Out-String
     Check "nix flake check" ($LASTEXITCODE -eq 0) ($check.Substring(0, [Math]::Min(300, $check.Length)))
 }
 
@@ -46,5 +50,5 @@ $ollama = ""
 if ($hasNixOS) { $ollama = (& wsl.exe -d NixOS -u root -- systemctl is-active ollama 2>&1 | Out-String) -replace "`0","" }
 Check "servico ollama ativo" ($ollama -match "active") "nixos-rebuild switch com o modulo jarbas"
 
-Write-Host "`n=== $pass/$($pass+$fail) passaram, $fail falharam ===" -ForegroundColor Cyan
+Write-Host "`n=== $pass/$($script:total) passaram, $fail falharam ===" -ForegroundColor Cyan
 exit $fail

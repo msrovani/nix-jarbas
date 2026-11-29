@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
+# W2-10: zero caminho hardcoded — raizes derivadas do diretorio do script.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JARBAS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+AETHER_DIR="${AETHER_DIR:-$JARBAS_ROOT/../AETHER}"
+AETHER_API_BIN="${AETHER_API_BIN:-$AETHER_DIR/target/release/aether-api}"
+NSGDB_DIR="${NSGDB_DIR:-$JARBAS_ROOT/../neural-sgdb}"
+NSGDB_BIN="${NSGDB_BIN:-$NSGDB_DIR/target/mcp-release/release/examples/mcp_server}"
+
 # Fase 3 — rebuild (fix de grupo) + re-seed (authority 160) + smoke final
 set -u
 systemctl stop aether-api
 sleep 2
 echo "=== rebuild ==="
-su nixos -c 'cd /mnt/c/Users/msrov/Documents/JARBAS && nix develop --command bash -c "cd /mnt/c/Users/msrov/Documents/AETHER && cargo build --release --bin aether-api --features api 2>&1 | tail -2"'
+su nixos -c "cd $JARBAS_ROOT && nix develop --command bash -c \"cd $AETHER_DIR && cargo build --release --bin aether-api --features api 2>&1 | tail -2\""
 echo "=== seed (com authority 160) ==="
-su nixos -c 'cd /mnt/c/Users/msrov/Documents/JARBAS && nix develop --command bash -c "cd OpenJarvis && OPENJARVIS_NSGDB_BIN=/mnt/c/Users/msrov/Documents/neural-sgdb/target/mcp-release/release/examples/mcp_server uv run python ../scripts/f3-seed-aether.py"' 2>&1 | tail -6
+su nixos -c "cd $JARBAS_ROOT && nix develop --command bash -c \"cd OpenJarvis && OPENJARVIS_NSGDB_BIN='$NSGDB_BIN' uv run python ../scripts/f3-seed-aether.py\"" 2>&1 | tail -6
 systemctl start aether-api
 sleep 3
 echo "=== AETHER direto (esperado act + Brasília) ==="

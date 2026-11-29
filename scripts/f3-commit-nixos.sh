@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
+# W2-10: zero caminho hardcoded — raizes derivadas do diretorio do script.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JARBAS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+AETHER_DIR="${AETHER_DIR:-$JARBAS_ROOT/../AETHER}"
+AETHER_API_BIN="${AETHER_API_BIN:-$AETHER_DIR/target/release/aether-api}"
+NSGDB_DIR="${NSGDB_DIR:-$JARBAS_ROOT/../neural-sgdb}"
+NSGDB_BIN="${NSGDB_BIN:-$NSGDB_DIR/target/mcp-release/release/examples/mcp_server}"
+
 # Fase 3 — commits como nixos (dubious ownership quando root)
 set -u
 echo "=== commit AETHER ==="
-cd /mnt/c/Users/msrov/Documents/AETHER
+cd "$AETHER_DIR"
 git add src/api/mod.rs src/agent/experts.rs
 git commit -q -m "feat(api): agente da borda ganha o especialista de memória quando --sgdb
 
@@ -18,7 +26,7 @@ davam act em query irrelevante). Encontrado no ciclo JARBAS Fase 3 (I3)."
 git log --oneline | head -1
 
 echo "=== commit nsgdb ==="
-cd /mnt/c/Users/msrov/Documents/neural-sgdb
+cd "$NSGDB_DIR"
 git add src/lexical.rs
 git commit -q -m "fix(lexical): tokenizer remove stop-words pt/en e tokens de 1 char
 
@@ -29,7 +37,7 @@ rebuildados do storage no boot, sem migração."
 git log --oneline | head -1
 
 echo "=== commit JARBAS ==="
-cd /mnt/c/Users/msrov/Documents/JARBAS
+cd "$JARBAS_ROOT"
 git add -A
 git commit -q -m "Fase 3: loop I3 fechado — AetherEngine (roteamento aprendido + breaker), aether-api.service, gate #1332"
 git log --oneline | head -2

@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
+# W2-10: zero caminho hardcoded — raizes derivadas do diretorio do script.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JARBAS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+AETHER_DIR="${AETHER_DIR:-$JARBAS_ROOT/../AETHER}"
+AETHER_API_BIN="${AETHER_API_BIN:-$AETHER_DIR/target/release/aether-api}"
+NSGDB_DIR="${NSGDB_DIR:-$JARBAS_ROOT/../neural-sgdb}"
+NSGDB_BIN="${NSGDB_BIN:-$NSGDB_DIR/target/mcp-release/release/examples/mcp_server}"
+
 # PyC thrash? (.so custoso?) — marca o prefixo, importa, ve o que regravou
-cd /mnt/c/Users/msrov/Documents/JARBAS/OpenJarvis
+cd "$JARBAS_ROOT/OpenJarvis"
 export PYTHONPYCACHEPREFIX="${XDG_CACHE_HOME:-$HOME/.cache}/jarbas/pycache"
 
 find "$PYTHONPYCACHEPREFIX" -name '*.pyc' -mmin -1 | wc -l > /tmp/changed_before.txt

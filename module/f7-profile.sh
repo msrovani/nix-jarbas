@@ -2,16 +2,101 @@
 # Fase 7 — jarbas-f7-profile: deteta GPU/CPU no primeiro boot do live USB e
 # aplica o perfil OLLAMA via nixos-rebuild.
 #
-# Chamado por jarbas-f7-profile.service (oneshot, no first boot do USB).
+# Chamado por jarbas-f7-profile.service (oneshot, no first boot da USB).
 # Sem sudo/root: rodamos como root (User=root na unit).
 # Elo fraco (RISCO): a FATO se que jogo GPU ele abre a tab é com = null.
-set -u
+# W1-01: pipefail e status real do nixos-rebuild (antes: `| tail` engolia falha).
+# W2-11: marker só é gravado após sucesso do perfil; gate numérico tok/s
+#        (PLANO §3.2) aceita GPU só acima do limiar, senão degrada para cpu.
+set -euo pipefail
 
 marker="/var/lib/f7-profile-done"
+profile_file="/var/lib/jarbas/f7-ollama-profile"
+
+# Gate configurável (sem caminhos hardcoded): variáveis de ambiente lidas da
+# unit systemd (module/live-usb.nix) ou exportadas no primeiro boot.
+threshold="${F7_TOKS_THRESHOLD:-65.7}"   # baseline CPU medido no WSL (PLANO §15)
+ollama_host="${F7_OLLAMA_HOST:-http://127.0.0.1:11434}"
+model="${F7_TOKS_MODEL:-}"
+timeout_s="${F7_TOKS_TIMEOUT:-180}"
+
 if [[ -f "$marker" ]]; then
   echo "[f7] perfil já aplicado nesta boot-reapply"
   exit 0
 fi
+
+# Mede tokens/s com um prompt CURTO via /api/generate do ollama.
+# Imprime apenas o número no stdout; falha => status != 0 (capturado abaixo).
+measure_toks() {
+  python3 - "$ollama_host" "$model" "$timeout_s" <<'PY'
+import json
+import sys
+import time
+import urllib.request
+
+host = sys.argv[1].rstrip("/")
+wanted = sys.argv[2]
+timeout = float(sys.argv[3])
+base = "http://127.0.0.1:11434" if not host else host
+
+try:
+    tags = None
+    for _ in range(10):
+        try:
+            with urllib.request.urlopen(base + "/api/tags", timeout=5) as response:
+                tags = json.load(response)
+            break
+        except Exception:
+            time.sleep(2)
+    if tags is None:
+        raise RuntimeError("ollama /api/tags indisponível")
+
+    name = wanted
+    if not name:
+        models = tags.get("models") or []
+        if not models:
+            raise RuntimeError("nenhum modelo instalado no ollama")
+        name = models[0]["name"]
+
+    payload = json.dumps({
+        "model": name,
+        "prompt": "Explique em uma frase o que é um hipocampo.",
+        "stream": False,
+        "options": {"num_predict": 48, "temperature": 0},
+    }).encode()
+    request = urllib.request.Request(
+        base + "/api/generate", data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    started = time.perf_counter()
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        result = json.load(response)
+    wall = time.perf_counter() - started
+    count = int(result.get("eval_count", 0))
+    duration = result.get("eval_duration") or result.get("total_duration") or 0
+    toks = (count / (duration / 1e9)) if duration else 0.0
+    sys.stderr.write(f"[f7] tok/s: modelo={name} wall={wall:.2f}s eval={count}\n")
+    if count <= 0 or toks <= 0:
+        raise RuntimeError("medição de tok/s vazia")
+    print(f"{toks:.2f}")
+except Exception as exc:
+    sys.stderr.write(f"[f7] tok/s: medição falhou ({exc})\n")
+    sys.exit(2)
+PY
+}
+
+# Reverte para o perfil CPU: grava o estado e pede um rebuild com o override
+# explícito consumido por module/live-usb.nix (JARBAS_OLLAMA_PROFILE=cpu).
+degrade_to_cpu() {
+  echo "[f7] degradando para cpu (ollama-cpu) — gate tok/s reprovado" >&2
+  mkdir -p "$(dirname "$profile_file")"
+  printf '%s\n' cpu > "$profile_file"
+  if JARBAS_OLLAMA_PROFILE=cpu nixos-rebuild switch; then
+    echo "[f7] rollback CPU aplicado via nixos-rebuild"
+  else
+    echo "[f7] rollback CPU FALHOU — perfil marcado cpu; retry no próximo boot" >&2
+  fi
+}
 
 echo "[f7] detectando hardware..."
 detected=""
@@ -26,22 +111,44 @@ echo "[f7] detectado: $detected"
 
 case "$detected" in
   cuda|rocm)
-    echo "[f7] aplicando perfil GPU via nixos-rebuild (npg accel é bindada no NixOS: GPU raiz /boot/efi?)"
-    nixos-rebuild switch 2>&1 | tail -3
+    echo "[f7] aplicando perfil GPU via nixos-rebuild"
+    # O override é lido por module/live-usb.nix na avaliação do rebuild.
+    if ! JARBAS_OLLAMA_PROFILE="$detected" nixos-rebuild switch; then
+      echo "[f7] nixos-rebuild FALHOU —Marker NÃO gravado (retry no próximo boot)" >&2
+      exit 1
+    fi
+
+    # W2-11: gate numérico — aceita GPU somente acima do limiar.
+    toks=""
+    if ! toks="$(measure_toks)"; then
+      degrade_to_cpu
+      detected="cpu"
+    elif awk -v t="$toks" -v th="$threshold" 'BEGIN { exit !(t > th) }'; then
+      echo "[f7] gate tok/s OK: $toks > $threshold — perfil $detected aceito"
+    else
+      echo "[f7] gate tok/s REPROVADO: $toks <= $threshold" >&2
+      degrade_to_cpu
+      detected="cpu"
+    fi
     ;;
   cpu)
     echo "[f7] CPU-only profile: ollama-cpu (default do NixOS 26.05)"
     ;;
 esac
 
+if [ -d "$(dirname "$profile_file")" ]; then
+  printf '%s\n' "$detected" > "$profile_file"
+fi
+
 # model-fit runtime: llmfit perfila o HW e escolhe o melhor modelo
 # (catálogo + score + tps estimado); registra no nsgdb; --apply puxa.
 if [ -x /etc/jarbas/jarbas-model-fit ]; then
   echo "[f7] model-fit (llmfit)..."
-  /etc/jarbas/jarbas-model-fit --apply 2>&1 | tail -5 || \
-    echo "[f7] model-fit indisponível (degradado: segue)"
+  if ! /etc/jarbas/jarbas-model-fit --apply; then
+    echo "[f7] model-fit indisponível (degradado: segue)" >&2
+  fi
 else
-  echo "[f7] model-fit wrapper ausente — pulado (degradado: qwen3:0.6b default)"
+  echo "[f7] model-fit wrapper ausente — pulado (degradado: qwen3:0.6b default)" >&2
 fi
 
 touch "$marker"

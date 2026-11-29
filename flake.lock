@@ -52,10 +52,23 @@
         "type": "github"
       }
     },
+    "openjarvis-src": {
+      "flake": false,
+      "locked": {
+        "path": "./OpenJarvis",
+        "type": "path"
+      },
+      "original": {
+        "path": "./OpenJarvis",
+        "type": "path"
+      },
+      "parent": []
+    },
     "root": {
       "inputs": {
         "nixos-generators": "nixos-generators",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "openjarvis-src": "openjarvis-src"
       }
     }
   },

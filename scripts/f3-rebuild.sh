@@ -1,7 +1,20 @@
 #!/usr/bin/env bash
+# W2-10: zero caminho hardcoded — raizes derivadas do diretorio do script.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JARBAS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+AETHER_DIR="${AETHER_DIR:-$JARBAS_ROOT/../AETHER}"
+AETHER_API_BIN="${AETHER_API_BIN:-$AETHER_DIR/target/release/aether-api}"
+NSGDB_DIR="${NSGDB_DIR:-$JARBAS_ROOT/../neural-sgdb}"
+NSGDB_BIN="${NSGDB_BIN:-$NSGDB_DIR/target/mcp-release/release/examples/mcp_server}"
+
 # Fase 3 — rebuild do organismo com aether-api + verificação das 4 portas
 set -u
-cp /mnt/c/Users/msrov/Documents/JARBAS/module/configuration.nix /etc/nixos/configuration.nix
+# W2-10: imports relativos exigem todos os module/*.nix em /etc/nixos/.
+cp "$JARBAS_ROOT"/module/*.nix /etc/nixos/
+install -Dm644 "$JARBAS_ROOT"/scripts/nx-ring.py /etc/nixos/scripts/nx-ring.py
+export JARBAS_FRONTEND_DIR="$JARBAS_ROOT/OpenJarvis/frontend"
+export JARBAS_NSGDB_BIN="$NSGDB_BIN"
+export JARBAS_AETHER_BIN="$AETHER_API_BIN"
 nixos-rebuild switch 2>&1 | tail -3
 echo "=== units ==="
 systemctl is-active aether-api jarvis-backend jarvis-frontend

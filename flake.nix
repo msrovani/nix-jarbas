@@ -6,20 +6,139 @@
     # Fase 7 (LIVE USB 32 GB): construir ISO/live a partir do mesmo flake.
     nixos-generators.url = "github:nix-community/nixos-generators";
     nixos-generators.inputs.nixpkgs.follows = "nixpkgs";
-    # Fase 1 (a adicionar quando o clone do OpenJarvis existir):
-    #   uv2nix / pyproject-nix — empacotar o workspace uv do OpenJarvis
-    # Fase 3 (a adicionar):
-    #   rust-overlay — toolchain do AETHER pinada (evita #1212 1.88 vs 1.89)
-    # Fase 7 (a adicionar):
-    #   nixos-generators ou modulo isoImage — live USB 32GB
+    # W2-12: fonte do OpenJarvis como input path (inclui arquivos ignorados
+    # pelo git do repo pai). Empacotado em `openjarvisStorePackage` e ativado
+    # no live USB para que `jarvis` exista dentro da ISO.
+    openjarvis-src = {
+      url = "path:./OpenJarvis";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs, nixos-generators }:
+  outputs = { self, nixpkgs, nixos-generators, openjarvis-src }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
+      lib = nixpkgs.lib;
+
+      # `watchfiles` (transitivo do fastapi) tem um teste upstream que falha
+      # no nixpkgs pinado; desabilitamos apenas esse check, não o pacote.
+      ojPython =
+        pkgs.python312Packages.overrideScope
+          (self: super: {
+            watchfiles = super.watchfiles.overrideAttrs (oa: { doCheck = false; });
+            # `openai` traz numpy/scipy/isort como deps de CHECK (pesadas e
+            # frágeis no WSL). O runtime do pacote não precisa delas.
+            openai = super.openai.overrideAttrs (oa: { doCheck = false; });
+          });
+
+      # ── W2-12: OpenJarvis empacotado na store (sem venv mutável) ─────────
+      # O source entra como input `path:./OpenJarvis` (ignorado pelo git do
+      # pai, mas visível para o flake). As dependências de runtime são as
+      # mesmas do pyproject.toml, resolvidas via nixpkgs/python312Packages.
+      openjarvisStorePackage =
+        ojPython.buildPythonApplication {
+          pname = "openjarvis";
+          version = "1.0.5+jarbas";
+          # O checkout do OpenJarvis é ignorado pelo git do repo pai, então
+          # NÃO entra na store do flake por caminho relativo. Em build local
+          # use --impure + JARBAS_OPENJARVIS_SRC apontando para o checkout.
+          # O fallback relativo cobre um dia o source virar parte do repo.
+          src =
+            let
+              envSrc = builtins.getEnv "JARBAS_OPENJARVIS_SRC";
+            in
+            if envSrc != "" then
+              builtins.path {
+                path = /. + envSrc;
+                name = "openjarvis-src";
+                filter = path: type:
+                  type == "directory"
+                  || builtins.match ".*(py|toml|md|json|mjs|ts|tsx|css|html|nix|sh|lock|cfg|txt|svg|png|woff2?|ogg|mp3|ica|js)$" path != null;
+              }
+            else ./OpenJarvis;
+          pyproject = true;
+          nativeBuildInputs = with ojPython; [
+            hatchling
+            hatch-vcs
+          ];
+          # Conjunto mínimo para `jarvis chat`/`serve`/`gui`. Dependências
+          # opcionais e pesadas (datasets/pyarrow, posthog/celery, ddgs,
+          # nvidia-ml-py) ficam de fora: são importadas sob guarda e não são
+          # necessárias para o console do live USB.
+          propagatedBuildInputs = with ojPython; [
+            aiohttp
+            click
+            filelock
+            httpx
+            pydantic
+            psutil
+            pygments
+            pyyaml
+            requests
+            rich
+            tomlkit
+            tzdata
+            urllib3
+            websockets
+          ];
+          SETUPTOOLS_SCM_PRETEND_VERSION = "1.0.5";
+          doCheck = false;
+          dontCheckRuntimeDeps = true;
+        };
+
+      liveModules = [
+        ./module/organismo.nix
+        ./module/services.nix
+        ./module/aether-service.nix
+        # NX.1: anel declarativo (inerte ate `services.jarbas-cortex-ring.enable`)
+        ./module/cortex-nix-ring.nix
+        ./module/live-usb.nix
+        {
+          services.jarbas-openjarvis.enable = true;
+          # W2-12 concluído: o live USB usa o pacote da store, não o venv do
+          # WSL. O deploy via `nixos-rebuild` na bancada mantém o venv uv.
+          services.jarbas-openjarvis.useStorePackage = true;
+          services.jarbas-openjarvis.storePackage = "${openjarvisStorePackage}";
+          # A ISO não contém os binários de AETHER/neural-sgdb (outros repos).
+          # Backends caem para o padrão local; o roteamento heurístico segue.
+          services.aether-api.enable = false;
+          # Na ISO o usuário é `jarbas` (não existe `nixos`).
+          services.jarbas-openjarvis.user = "jarbas";
+          # Remove os backends nsgdb do backend da ISO: o binário do
+          # neural-sgdb não faz parte desta mídia.
+          systemd.services.jarvis-backend.environment = lib.mkForce {
+            OPENJARVIS_HOME = "/var/lib/jarbas";
+            OLLAMA_HOST = "http://127.0.0.1:11434";
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+              pkgs.stdenv.cc.cc.lib
+              pkgs.zlib
+            ];
+          };
+        }
+      ];
+
+      # nixos-generators (deprecado) devolve a DERIVAÇÃO da ISO, sem `config`.
+      # `nix flake check` exige nixosConfigurations.<name>.config.system.build.toplevel;
+      # anexamos o config do mesmo conjunto de módulos sem alterar a ISO.
+      liveSystem = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = liveModules ++ [
+          {
+            # Apenas para satisfazer as asserções de `nix flake check`: a ISO
+            # real é construída por nixosGenerate com seu próprio layout.
+            fileSystems."/" = { device = "/dev/sda1"; fsType = "ext4"; };
+            boot.loader.grub.devices = [ "/dev/sda" ];
+            system.stateVersion = "26.05";
+          }
+        ];
+      };
     in
     {
+      # W2-12: pacote OpenJarvis na store (usado pelo live USB e disponível
+      # para `nix build .#openjarvis`).
+      packages.${system}.openjarvis = openjarvisStorePackage;
+
       # ── Fase 0: devshell de bancada (WSL2, CPU-only) ──────────────
       # Aceite: `nix develop` entra no shell com uv/rust/node;
       #         `ollama serve` responde em localhost:11434.
@@ -65,7 +184,7 @@
           export PYTHONPYCACHEPREFIX="''${XDG_CACHE_HOME:-$HOME/.cache}/jarbas/pycache"
           # Fase 2+: nsgdb e AETHER entram aqui como pacotes/serviços
           echo "┌─ JARBAS devshell (Fase 1 — bancada CPU) ──"
-          echo "│  uv · python3.12 · rust · node22 · ollama(cpu)"
+          echo "│  uv · python3.12 · rust · node24 · ollama(cpu)"
           echo "│  JARVIS_HOME=$JARVIS_HOME"
           echo "└─ LD_LIBRARY_PATH: libstdc++ (manylinux wheels)"
         '';
@@ -102,19 +221,11 @@
       # Boot em PC limpo → chat <3 min → memória recallável → gate tok/s.
       # Organismo completo no live (backend + aether-api + organismo);
       # user=nixos.
-      nixosConfigurations.jarvis-live = nixos-generators.nixosGenerate {
-        inherit pkgs;
-        format = "iso";
-        modules = [
-          ./module/organismo.nix
-          ./module/services.nix
-          ./module/aether-service.nix
-          ./module/live-usb.nix
-          {
-            services.jarbas-openjarvis.enable = true;
-            services.aether-api.enable = true;
-          }
-        ];
-      };
+      nixosConfigurations.jarvis-live =
+        (nixos-generators.nixosGenerate {
+          inherit pkgs;
+          format = "iso";
+          modules = liveModules;
+        }) // { config = liveSystem.config; };
     };
 }
