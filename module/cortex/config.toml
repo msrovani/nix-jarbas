@@ -1,0 +1,23 @@
+# JARBAS — configuração do organismo (OpenJarvis) no live USB.
+#
+# Instalado em /var/lib/jarbas/config.toml no boot por module/live-usb.nix.
+# O shell do chat (/bin/jarbas-console) e o jarvis-backend leem daqui via
+# OPENJARVIS_HOME, então persona e decoding valem nas duas superfícies
+# (tty do live e API :8000).
+#
+# A persona fica no SOUL.md do mesmo diretório (carregada automaticamente
+# como "## Agent Persona" pelo SystemPromptBuilder).
+#
+# Temperatura baixa + resposta curta: no pior caso o live roda qwen3:0.6b,
+# e em temp. 0.7 um modelo desse tamanho emenda a resposta anterior com a
+# nova ("errando a conversa"). Sem persona fixa, ele também trocava de
+# idioma e de identidade no meio do papo.
+
+[intelligence]
+temperature = 0.3
+max_tokens = 512
+
+[system_prompt]
+# Hora local no prompt (o modelo converte timestamps sem chutar UTC).
+include_current_time = true
+timezone = "America/Sao_Paulo"
