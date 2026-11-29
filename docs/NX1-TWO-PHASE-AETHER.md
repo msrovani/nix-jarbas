@@ -174,11 +174,59 @@ bloqueio sob 403/`Abstain`/`Propose`/offline/token ausente, TTL 600 s e
 emissão de rollback. O `opener` HTTP é injetado — nenhum teste depende de um
 AETHER real nem de `nix` instalado (`parse_cmd=None`).
 
+## Verificação de eval (fecha o gap do `--parse`)
+
+`--parse` só checa sintaxe; não vê `services.jarbas-cortex-ring` inexistente nem
+atributo indefinido. O eval que prova o contrato (executado na WSL, ~3 s):
+
+```bash
+# caminho direto evita o `builtins.getFlake` recopiar a árvore para a store
+cat > /tmp/nx1_eval.nix <<'EOF'
+let
+  nixpkgs = import <nixpkgs> { };
+  lib = nixpkgs.lib;
+  evalConfig = import <nixpkgs/nixos/lib/eval-config.nix>;
+  repo = /mnt/c/Users/msrov/Documents/JARBAS;
+  sys = evalConfig {
+    system = "x86_64-linux";
+    modules = [
+      (repo + "/module/cortex-nix-ring.nix")          # re-export (layout checkout)
+      { services.jarbasCortexRing.enable = true; }
+    ];
+  };
+  c = sys.config;
+in { inherit (c.services.jarbasCortexRing) enable armRing twoPhase;
+     pathUnits = builtins.attrNames c.systemd.paths;
+     exec = c.systemd.services.nosd-nix-apply.serviceConfig.ExecStart;
+     nosdUnit = c.systemd.services ? nosd;
+     env = c.systemd.services.nosd-nix-apply.environment; }
+EOF
+nix eval --impure --json --file /tmp/nx1_eval.nix
+```
+
+Resultado em 2026-11-29 (nixpkgs `26.05pre-git` da WSL):
+
+| Checagem | Resultado |
+|---|---|
+| `services.jarbasCortexRing.enable` | `true` |
+| `armRing` / `twoPhase` | `false` / `true` (defaults fail-closed) |
+| units de path | `nosd-nix-apply`, `nosd-nix-rollback` |
+| `nosd-nix-apply` | `Type=oneshot`, `ExecStart` = derivação `nosd-nix-apply`, `PATH` com `nixos-rebuild-ng` |
+| `armRing = true` | injeta `NOSD_NIX_RING=1` (+ `NOSD_NIX_TWO_PHASE=1`) |
+| `services.nosd` ausente | `systemd.services ? nosd` = `false` — **nenhuma** unit vazia |
+| `/etc/nixos/ai-managed.nix` ausente | não importado (comportamento esperado no eval offline) |
+
+O eval pegou um bug real: o `lib.mkIf (config.services ? nosd)` aplicado ao
+atributo interno (`systemd.services.nosd.serviceConfig.Environment`) **criava**
+`systemd.services.nosd` sem `ExecStart`. Trocado por `systemd.services =
+lib.mkMerge [ { …units… } (lib.mkIf (config.services ? nosd) { …env… }) ]`.
+
 ## Limites honestos
 
-- O `nixos-rebuild` do host **não** foi rodado depois da consolidação: a troca
-  de opção (`services.jarbasCortexRing.enable = true`) e o re-export só foram
-  verificados por `nix-instantiate --parse`, não por eval completo.
+- O `nixos-rebuild` do host **não** foi rodado depois da consolidação. O eval foi
+  feito com `lib` do nixpkgs do canal da WSL (`26.05pre-git`), não com o pin do
+  `flake.lock` — suficiente para o contrato do módulo, não para prometer o build
+  do host. Rodar `nixos-rebuild build-vm` antes de armar o anel.
 
 - `nixos-rebuild build-vm/test/switch` **não** foram executados: só o parse
   (`nix-instantiate --parse` via WSL NixOS) foi provado neste host Windows.

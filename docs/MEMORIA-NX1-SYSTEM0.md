@@ -83,8 +83,11 @@ read-only) para dentro do `nix-jarbas`. Commit `2378bc6`.
   dois layouts (`builtins.pathExists` + `lib.findFirst`) e o deploy precisa
   copiar `nix/modules/` para `/etc/nixos/nix/modules/`.
 - **Renomear opção não aparece no `--parse`**, só no eval: `--parse` valida
-  sintaxe, não `services.jarbas-cortex-ring` inexistente. Sem `nix-build`, o
-  rename tem de ser seguido de `nixos-rebuild build-vm` pela pessoa.
+  sintaxe, não `services.jarbas-cortex-ring` inexistente. Eval barato na WSL:
+  `import <nixpkgs/nixos/lib/eval-config.nix>` + path literal do repo (~3 s).
+  `builtins.getFlake "/mnt/c/…"` recopia a árvore inteira para a store
+  ("copying … to the store") e cada tentativa leva minutos.
+- **`mkIf` no atributo interno materializa a unit**: `systemd.services.nosd.serviceConfig.Environment = lib.mkIf cond …` cria `nosd.service` sem `ExecStart` mesmo com `cond = false`. Usar `systemd.services = lib.mkMerge [ { … } (lib.mkIf cond { … }) ]`.
 - **`imports` condicional de `/etc/nixos/ai-managed.nix` mora no módulo canônico**
   (path fixo, avaliado antes das opções) — o re-export não importa nada.
 - **Testar o shim é testar contrato, não implementação**: 6 casos via

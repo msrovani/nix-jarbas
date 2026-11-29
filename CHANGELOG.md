@@ -41,10 +41,22 @@ duas implementações concorrentes do anel e dois escritores possíveis de
 - Suíte: **52 testes OK** (`python -m unittest discover -s python/jarbas_system0/tests`).
 - `nix-instantiate --parse` OK em `nix/modules/{cortex-nix-ring,ai-managed}.nix`,
   `module/cortex-nix-ring.nix`, `module/configuration.nix` e `flake.nix`.
+- **Eval executado** (fecha o gap do `--parse`): `nix eval` via
+  `import <nixpkgs/nixos/lib/eval-config.nix>` sobre
+  `module/cortex-nix-ring.nix` + `services.jarbasCortexRing.enable = true` →
+  `enable=true`, unidades `nosd-nix-apply`/`nosd-nix-rollback` com
+  `Type=oneshot` e `ExecStart` válido (PATH com `nixos-rebuild-ng`),
+  `armRing=true` injetando `NOSD_NIX_RING=1`. Receita no
+  `docs/NX1-TWO-PHASE-AETHER.md`.
+- O eval pegou um bug real: `lib.mkIf (config.services ? nosd)` no atributo
+  interno criava `systemd.services.nosd` sem `ExecStart`; agora o módulo usa
+  `systemd.services = lib.mkMerge [ … (lib.mkIf …) ]` e nenhuma unit vazia
+  aparece quando `services.nosd` não existe.
 - Contrato registrado em três lugares: docstring de `nix_ring_gate.py`, cabeçalho
   de `nix/modules/cortex-nix-ring.nix` e seção "NX.1 — autoridade única" do `README.md`.
 - Limite honesto: nenhum `nixos-rebuild` foi executado após a troca de opção e do
-  re-export — só parse. Validar com `nixos-rebuild build-vm` antes de armar o anel.
+  re-export; o eval usou o nixpkgs do canal da WSL (`26.05pre-git`), não o pin do
+  `flake.lock`. Validar com `nixos-rebuild build-vm` antes de armar o anel.
 
 ## Fases concluídas (8/8 + model-fit runtime)
 

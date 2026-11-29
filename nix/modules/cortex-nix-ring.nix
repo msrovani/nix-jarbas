@@ -261,25 +261,6 @@ in
       };
     };
 
-    systemd.services.nosd-nix-apply = {
-      description = "Apply nosd staging -> ai-managed.nix (build-vm/test/switch two-phase)";
-      after = [ "local-fs.target" ];
-      path = [ config.system.build.nixos-rebuild pkgs.nix pkgs.util-linux pkgs.coreutils pkgs.gnugrep ];
-      environment = {
-        NOSD_DATA_DIR = cfg.stateDir;
-        NOSD_AI_MANAGED_PATH = cfg.managedFile;
-      } // lib.optionalAttrs cfg.armRing {
-        NOSD_NIX_RING = "1";
-      } // lib.optionalAttrs cfg.twoPhase {
-        NOSD_NIX_TWO_PHASE = "1";
-      };
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${applyScript}";
-        Nice = 5;
-      };
-    };
-
     systemd.paths.nosd-nix-rollback = {
       wantedBy = [ "multi-user.target" ];
       pathConfig = {
@@ -288,32 +269,60 @@ in
       };
     };
 
-    systemd.services.nosd-nix-rollback = {
-      description = "nixos-rebuild --rollback when nix-rollback.request exists";
-      path = [ config.system.build.nixos-rebuild pkgs.nix pkgs.util-linux pkgs.coreutils ];
-      environment = {
-        NOSD_DATA_DIR = cfg.stateDir;
-      } // lib.optionalAttrs cfg.armRing {
-        NOSD_NIX_RING = "1";
-      };
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${rollbackScript}";
-        Nice = 5;
-      };
-    };
+    # mkMerge + mkIf no valor: sem `services.nosd` no sistema nenhuma unit
+    # `nosd.service` vazia é criada (um mkIf no atributo interno, como no
+    # esboço portado, ainda materializava a unit sem ExecStart).
+    systemd.services = lib.mkMerge [
+      {
+        nosd-nix-apply = {
+          description = "Apply nosd staging -> ai-managed.nix (build-vm/test/switch two-phase)";
+          after = [ "local-fs.target" ];
+          path = [ config.system.build.nixos-rebuild pkgs.nix pkgs.util-linux pkgs.coreutils pkgs.gnugrep ];
+          environment = {
+            NOSD_DATA_DIR = cfg.stateDir;
+            NOSD_AI_MANAGED_PATH = cfg.managedFile;
+          } // lib.optionalAttrs cfg.armRing {
+            NOSD_NIX_RING = "1";
+          } // lib.optionalAttrs cfg.twoPhase {
+            NOSD_NIX_TWO_PHASE = "1";
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${applyScript}";
+            Nice = 5;
+          };
+        };
 
-    # O daemon nosd (quando presente) recebe os mesmos kill switches por env.
-    systemd.services.nosd.serviceConfig.Environment = lib.mkIf (config.services ? nosd) (lib.mkAfter (
-      [
-        "NOSD_AI_MANAGED_PATH=${cfg.managedFile}"
-        "NOSD_DATA_DIR=${cfg.stateDir}"
-      ]
-      ++ lib.optional cfg.autoSwitch "NOSD_NIX_AUTO_SWITCH=1"
-      ++ lib.optional cfg.requireHitlConfirm "NOSD_NIX_REQUIRE_HITL=1"
-      ++ lib.optional cfg.armRing "NOSD_NIX_RING=1"
-      ++ lib.optional cfg.twoPhase "NOSD_NIX_TWO_PHASE=1"
-    ));
+        nosd-nix-rollback = {
+          description = "nixos-rebuild --rollback when nix-rollback.request exists";
+          path = [ config.system.build.nixos-rebuild pkgs.nix pkgs.util-linux pkgs.coreutils ];
+          environment = {
+            NOSD_DATA_DIR = cfg.stateDir;
+          } // lib.optionalAttrs cfg.armRing {
+            NOSD_NIX_RING = "1";
+          };
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${rollbackScript}";
+            Nice = 5;
+          };
+        };
+      }
+
+      # O daemon nosd (quando presente) recebe os mesmos kill switches por env.
+      (lib.mkIf (config.services ? nosd) {
+        nosd.serviceConfig.Environment = lib.mkAfter (
+          [
+            "NOSD_AI_MANAGED_PATH=${cfg.managedFile}"
+            "NOSD_DATA_DIR=${cfg.stateDir}"
+          ]
+          ++ lib.optional cfg.autoSwitch "NOSD_NIX_AUTO_SWITCH=1"
+          ++ lib.optional cfg.requireHitlConfirm "NOSD_NIX_REQUIRE_HITL=1"
+          ++ lib.optional cfg.armRing "NOSD_NIX_RING=1"
+          ++ lib.optional cfg.twoPhase "NOSD_NIX_TWO_PHASE=1"
+        );
+      })
+    ];
 
     environment.systemPackages = [
       (pkgs.writeShellScriptBin "nosd-nix-rollback-request" ''
