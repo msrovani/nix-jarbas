@@ -38,12 +38,14 @@ OpenJarvis backend :8000 ◄──────── neural-sgdb MCP :stdio
 
 ## Estado dos repos
 
-| Repo | Commits da sessão | Remoto |
+| Repo | Versão / HEAD | Remoto |
 |---|---|---|
 | JARBAS | 15 commits (`f0..f8`) | sem remote (novo) |
 | OpenJarvis (clone) | 4 commits de patches/gates | github.com/open-jarvis/OpenJarvis (upstream, PRs candidatas) |
-| AETHER | 2 commits (memory expert + coherence) | github.com/msrovani/AETHER |
-| neural-sgdb | 2 commits (probe scope + stop-words) | github.com/msrovani/neural-sgdb |
+| AETHER | `0.6.6` @ `195770c` (`v0.1.12-81-g195770c`, 2026-11-28) | github.com/msrovani/AETHER |
+| neural-sgdb | `1.7.5` @ `50b09c0` (`v1.7.2-12-g50b09c0`, 2026-11-28) | github.com/msrovani/neural-sgdb |
+
+> **Atualização 2026-11-29:** referências de versão/HEAD de AETHER e neural-sgdb sincronizadas com os repos locais em `C:\Users\msrov\Documents\AETHER` e `C:\Users\msrov\Documents\neural-sgdb`. As referências históricas a commits específicos (ex.: `3143c2c`, `e4e097f`, `1d6fdf0`) foram mantidas onde descrevem correções feitas naquela fase.
 
 ## PRs candidatas a upstream
 
