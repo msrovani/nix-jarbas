@@ -1,20 +1,36 @@
-# JARBAS — Registro de implementação (2026-11-23 → 2026-11-26)
+# JARBAS — Registro de implementação (2026-11-23 → 2026-11-29)
 
 Organismo completo: NixOS (corpo) + OpenJarvis (córtex) + neural-sgdb (hipocampo) + AETHER (cerebelo).
+
+## NX.1 two-phase + system0 internalizado (2026-11-29)
+
+Duas entregas no mesmo commit `2378bc6` (13 arquivos novos, +2900 linhas; nenhum arquivo rastreado alterado):
+
+| Entrega | Arquivos | Evidência |
+|---|---|---|
+| `system0` internalizado (sai a dependência do pacote `openjarvis`) | `python/jarbas_system0/{system0,system0_gates,__init__}.py` + 5 módulos de teste | **36 testes** verdes, só stdlib |
+| Anel NX.1 two-phase com gate AETHER | `nix/modules/cortex-nix-ring.nix`, `nix/modules/ai-managed.nix`, `python/jarbas_system0/nix_ring_gate.py` | **10 testes** verdes; `nix-instantiate --parse` OK nos 2 módulos |
+
+- Modelo portado do NiX-AIOS (`2f18f2a`, read-only): request files em `/var/lib/nosd` observados por `systemd.path`, helpers root `nosd-nix-apply`/`nosd-nix-rollback`; o daemon nunca roda `nixos-rebuild`.
+- Defaults preservados: `armRing=false`, `autoSwitch=false`, `requireHitlConfirm=true`, `buildVmFirst=true`, `twoPhase=true`. Opções em `services.jarbasCortexRing` (o módulo legado `module/cortex-nix-ring.nix`, single-phase via `scripts/nx-ring.py`, segue intacto e é quem está importado hoje).
+- Ponto de inserção do gate: entre `nixos-rebuild test` (Fase 1) e `nixos-rebuild switch` (Fase 2). `nix-confirm.request` só é gravado com HTTP 200 + `verdict=="Act"` + `effect_allowed==true` de `POST /v1/aether/verdict` com `x-aether-hitl`; o helper ainda confere `verdict_digest == sha256(/etc/nixos/ai-managed.nix)` e TTL de 600 s antes do switch.
+- Suíte completa: `python -m unittest discover -s python/jarbas_system0/tests` → **46 testes OK** (36 + 10), sem `PYTHONPATH`.
+- Detalhes: `docs/NX1-TWO-PHASE-AETHER.md`; aprendizados: `docs/MEMORIA-NX1-SYSTEM0.md`.
+- Limite honesto: `nixos-rebuild build-vm/test/switch` não executados (host Windows); só parse. Contrato AETHER provado por injeção de `opener`, não contra servidor vivo nesta rodada.
 
 ## Fases concluídas (8/8 + model-fit runtime)
 
 | Fase | Data | Entrega | Evidência |
 |---|---|---|---|
 | 0 | 11-24 | NixOS-WSL 26.05 + flake + ollama-cpu + rollback | f0-check 6/6 |
-| 1 | 11-24 | OpenJarvis 9991 testes verdes + backend/frontend systemd + `OPENJARVIS_HOME` | 9991 passed |
+| 1 | 11-24 | OpenJarvis 9991 testes verdes + backend/frontend systemd + `OPENJARVIS_HOME` | 9991 passed (marco da Fase 1); baseline real 2026-11-27: **10019 passed / 117 skipped** |
 | 2 | 11-24 | nsgdb adapter I1 (memory+traces+scheduler) · 2 fixes nsgdb · 14/14 gates | `test_nsgdb_adapter` |
 | 3 | 11-24 | AETHER I3 loop fechado: act com **0 tokens** · breaker · `aether-api.service` · #1332 | `test_aether_engine` 11/11 |
 | 4 | 11-24 | **13 anticorpos** verdes · I2 `recall(path=)` injeta regra e roda gate · 3 fixes clone | 59 passed |
 | 5 | 11-25 | Ciclo auto-melhoria: quarentena→gates→geração→pós-métrica nsgdb | `cycle-f5-20261125` |
 | 6 | 11-26 | Doutrina L4 "sem pesos" + `commit_run` F5-retro + health/tensions/era | `f6-cycle.sh` |
 | 7 | 11-26 | Live USB ISO 551MB + zram + GPU first-boot (`jarbas-f7-profile`) + degradado | `nix build .#nixosConfigurations.jarvis-live` |
-| 8 | 11-26 | **SQLite zero no organismo** · v1: audit hash-chain JSONL · v2: telemetria JSONL-particionada · v3: 5 stores → JSONL | **10011 passed / 0 failed** |
+| 8 | 11-26 | **SQLite — scrub parcial (v1/v2/v3-parte1)** · v1: audit hash-chain JSONL · v2: telemetria JSONL-particionada · v3-parte1: 5 stores → JSONL · **~10 arquivos de estado interno ainda em SQLite** (pendência documentada) | baseline real 2026-11-27: suíte **10019 passed / 117 skipped**; gates **59 passed / 2 skipped** via `nix develop` |
 | 7b | 11-26 | **model-fit runtime (llmfit)**: registry multi-propósito geral/visão/emb/reason/codigo | `f7-model-fit.py` |
 
 ## Arquitetura final
@@ -40,12 +56,17 @@ OpenJarvis backend :8000 ◄──────── neural-sgdb MCP :stdio
 
 | Repo | Versão / HEAD | Remoto |
 |---|---|---|
-| JARBAS | 15 commits (`f0..f8`) | sem remote (novo) |
+| JARBAS | `master` (`f0..f8` + bridge + NX.1) | github.com/msrovani/nix-jarbas (público) |
 | OpenJarvis (clone) | 4 commits de patches/gates | github.com/open-jarvis/OpenJarvis (upstream, PRs candidatas) |
 | AETHER | `0.6.6` @ `195770c` (`v0.1.12-81-g195770c`, 2026-11-28) | github.com/msrovani/AETHER |
 | neural-sgdb | `1.7.5` @ `50b09c0` (`v1.7.2-12-g50b09c0`, 2026-11-28) | github.com/msrovani/neural-sgdb |
 
 > **Atualização 2026-11-29:** referências de versão/HEAD de AETHER e neural-sgdb sincronizadas com os repos locais em `C:\Users\msrov\Documents\AETHER` e `C:\Users\msrov\Documents\neural-sgdb`. As referências históricas a commits específicos (ex.: `3143c2c`, `e4e097f`, `1d6fdf0`) foram mantidas onde descrevem correções feitas naquela fase.
+
+> **JARBAS com remote (2026-11-29):** `origin = https://github.com/msrovani/nix-jarbas.git`
+> configurado com `master` rastreando `origin/master`; `7928ab1` e o commit NX.1
+> foram enviados. O repo é público. `docs/SEM-REMOTE.md` descreve o período
+> anterior (sem CI/backup externo) e não é mais o estado atual.
 
 ## PRs candidatas a upstream
 
@@ -61,3 +82,11 @@ OpenJarvis backend :8000 ◄──────── neural-sgdb MCP :stdio
 4. uv2nix (empacotamento puro) → Fase 8+
 5. Replay I4 (outbox → EXP3 cross-substrato)
 6. Windows binary do nsgdb (pré-fix) + recompressão memory.db dev (159MB)
+7. ~~Configurar `origin` do JARBAS~~ — **feito 2026-11-29**: `github.com/msrovani/nix-jarbas`, `master` com tracking, push normal (sem force/amend)
+8. Banner `node22` em `flake.nix:68` (devshell usa `nodejs_24`; arquivo fora do escopo desta rodada)
+
+## Ondas 1–3 (verificabilidade, segurança e documentação)
+
+O resumo do que foi implementado e do que ficou pendente está em
+`docs/STATUS-IMPLEMENTACAO.md`; o ponto de partida é `docs/BASELINE-2026-11-27.md`
+(**10019 passed / 117 skipped**, com gates 59 passed / 2 skipped).
