@@ -12,11 +12,39 @@ Duas entregas no mesmo commit `2378bc6` (13 arquivos novos, +2900 linhas; nenhum
 | Anel NX.1 two-phase com gate AETHER | `nix/modules/cortex-nix-ring.nix`, `nix/modules/ai-managed.nix`, `python/jarbas_system0/nix_ring_gate.py` | **10 testes** verdes; `nix-instantiate --parse` OK nos 2 módulos |
 
 - Modelo portado do NiX-AIOS (`2f18f2a`, read-only): request files em `/var/lib/nosd` observados por `systemd.path`, helpers root `nosd-nix-apply`/`nosd-nix-rollback`; o daemon nunca roda `nixos-rebuild`.
-- Defaults preservados: `armRing=false`, `autoSwitch=false`, `requireHitlConfirm=true`, `buildVmFirst=true`, `twoPhase=true`. Opções em `services.jarbasCortexRing` (o módulo legado `module/cortex-nix-ring.nix`, single-phase via `scripts/nx-ring.py`, segue intacto e é quem está importado hoje).
+- Defaults preservados: `armRing=false`, `autoSwitch=false`, `requireHitlConfirm=true`, `buildVmFirst=true`, `twoPhase=true`. Opções em `services.jarbasCortexRing` (consolidado ainda em 2026-11-29: `module/cortex-nix-ring.nix` virou re-export e `scripts/nx-ring.py` virou shim — ver seção seguinte).
 - Ponto de inserção do gate: entre `nixos-rebuild test` (Fase 1) e `nixos-rebuild switch` (Fase 2). `nix-confirm.request` só é gravado com HTTP 200 + `verdict=="Act"` + `effect_allowed==true` de `POST /v1/aether/verdict` com `x-aether-hitl`; o helper ainda confere `verdict_digest == sha256(/etc/nixos/ai-managed.nix)` e TTL de 600 s antes do switch.
 - Suíte completa: `python -m unittest discover -s python/jarbas_system0/tests` → **46 testes OK** (36 + 10), sem `PYTHONPATH`.
 - Detalhes: `docs/NX1-TWO-PHASE-AETHER.md`; aprendizados: `docs/MEMORIA-NX1-SYSTEM0.md`.
 - Limite honesto: `nixos-rebuild build-vm/test/switch` não executados (host Windows); só parse. Contrato AETHER provado por injeção de `opener`, não contra servidor vivo nesta rodada.
+
+## Consolidação do anel — uma autoridade só (2026-11-29)
+
+Auditoria: `module/configuration.nix` importa `./cortex-nix-ring.nix`, `flake.nix`
+(liveModules) importa o mesmo arquivo e `scripts/f2-wire-organismo.sh` /
+`f3-rebuild.sh` instalavam `scripts/nx-ring.py` em `/etc/nixos/scripts/`. Havia
+duas implementações concorrentes do anel e dois escritores possíveis de
+`nix-{apply,confirm,rollback}.request` — bypass em potencial do veredito AETHER.
+
+| Antes | Depois |
+|---|---|
+| `module/cortex-nix-ring.nix` (opções, units, guard de 30 s) | re-export de ~30 linhas: localiza `nix/modules/cortex-nix-ring.nix` (checkout ou `/etc/nixos/`) e só faz `imports` |
+| `scripts/nx-ring.py` (850 linhas: allowlist, staging, HITL, switch, guard) | shim de ~35 linhas: `sys.path` + aviso de depreciação + `nix_ring_gate.cli()` |
+| `module/ai-managed.nix` + `nix/modules/ai-managed.nix` | só `nix/modules/ai-managed.nix`; deploy copia como seed **sem sobrescrever** `/etc/nixos/ai-managed.nix` existente |
+| `services.jarbas-cortex-ring.enable` | `services.jarbasCortexRing.enable` (já `true` em `module/configuration.nix`, inerte: `armRing=false`) |
+| guard pós-switch de 30 s | rollback explícito via `nix-rollback.request` / `request_rollback()`; barreira antes do switch é o veredito AETHER |
+
+- `scripts/tests/test_nx_ring.py` (que exercitava os internos do script) saiu;
+  entrou `python/jarbas_system0/tests/test_nx_ring_shim.py` (6 casos: aviso de
+  depreciação, `validate` ok/denylist, `apply` armado e desarmado, `confirm` sem
+  HITL, `rollback`/`status`).
+- Suíte: **52 testes OK** (`python -m unittest discover -s python/jarbas_system0/tests`).
+- `nix-instantiate --parse` OK em `nix/modules/{cortex-nix-ring,ai-managed}.nix`,
+  `module/cortex-nix-ring.nix`, `module/configuration.nix` e `flake.nix`.
+- Contrato registrado em três lugares: docstring de `nix_ring_gate.py`, cabeçalho
+  de `nix/modules/cortex-nix-ring.nix` e seção "NX.1 — autoridade única" do `README.md`.
+- Limite honesto: nenhum `nixos-rebuild` foi executado após a troca de opção e do
+  re-export — só parse. Validar com `nixos-rebuild build-vm` antes de armar o anel.
 
 ## Fases concluídas (8/8 + model-fit runtime)
 

@@ -40,7 +40,7 @@ read-only) para dentro do `nix-jarbas`. Commit `2378bc6`.
   o pacote, `tests/_oj_shims.py` reimplementa só a superfície exercitada
   (`AetherEngine`, `ToolExecutor`, `BaseTool`, `ToolSpec`, `ToolCall`,
   `_system0_gate`) em stdlib. Efeito: 36 testes verdes sem dependência externa.
-- Contagem é evidência: **36** (System-0) + **10** (NX) = **46**. Números em
+- Contagem é evidência: **36** (System-0) + **16** (NX: 10 gate + 6 shim) = **52**. Números em
   prosa envelhecem; conferir `Ran N tests` na saída, não a lembrança.
 
 ## Nix (sem NixOS no host)
@@ -75,6 +75,23 @@ read-only) para dentro do `nix-jarbas`. Commit `2378bc6`.
   só o gate deixaria o buraco se alguém escrevesse o arquivo à mão.
 - Token HITL vazio é verificado **antes** de qualquer I/O de rede; o teste
   afirma `opener` não chamado. Fail-closed barato não deve custar um timeout.
+
+## Consolidação do anel (2026-11-29)
+
+- **`cp module/*.nix /etc/nixos/` achata o deploy**: import relativo
+  (`../nix/modules/…`) quebra no host. Re-export precisa descobrir o caminho em
+  dois layouts (`builtins.pathExists` + `lib.findFirst`) e o deploy precisa
+  copiar `nix/modules/` para `/etc/nixos/nix/modules/`.
+- **Renomear opção não aparece no `--parse`**, só no eval: `--parse` valida
+  sintaxe, não `services.jarbas-cortex-ring` inexistente. Sem `nix-build`, o
+  rename tem de ser seguido de `nixos-rebuild build-vm` pela pessoa.
+- **`imports` condicional de `/etc/nixos/ai-managed.nix` mora no módulo canônico**
+  (path fixo, avaliado antes das opções) — o re-export não importa nada.
+- **Testar o shim é testar contrato, não implementação**: 6 casos via
+  `subprocess` em `scripts/nx-ring.py` provam que o request file só aparece pelo
+  gate (armado) e que `confirm` sem HITL não escreve nada.
+- Remover o guard pós-switch é mudança de comportamento: registrar no CHANGELOG
+  que a barreira agora é o veredito AETHER + `nix-rollback.request` explícito.
 
 ## Higiene de commit
 

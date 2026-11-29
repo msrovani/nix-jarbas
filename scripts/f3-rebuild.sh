@@ -11,7 +11,11 @@ NSGDB_BIN="${NSGDB_BIN:-$NSGDB_DIR/target/mcp-release/release/examples/mcp_serve
 set -u
 # W2-10: imports relativos exigem todos os module/*.nix em /etc/nixos/.
 cp "$JARBAS_ROOT"/module/*.nix /etc/nixos/
-install -Dm644 "$JARBAS_ROOT"/scripts/nx-ring.py /etc/nixos/scripts/nx-ring.py
+# NX.1: implementacao unica em nix/modules/ (module/cortex-nix-ring.nix re-exporta).
+install -d /etc/nixos/nix/modules
+cp "$JARBAS_ROOT"/nix/modules/*.nix /etc/nixos/nix/modules/
+# Superficie gerenciada: seed so quando ainda nao existe (nao sobrescreve estado aprovado).
+[ -f /etc/nixos/ai-managed.nix ] || cp "$JARBAS_ROOT"/nix/modules/ai-managed.nix /etc/nixos/ai-managed.nix
 export JARBAS_FRONTEND_DIR="$JARBAS_ROOT/OpenJarvis/frontend"
 export JARBAS_NSGDB_BIN="$NSGDB_BIN"
 export JARBAS_AETHER_BIN="$AETHER_API_BIN"

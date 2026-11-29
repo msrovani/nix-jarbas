@@ -54,6 +54,25 @@ O devshell fornece **Node 24** (`nodejs_24`, npm ≥11.19) — não Node 22. O t
 a correção do banner ficou pendente porque `flake.nix` está fora do escopo desta
 rodada (ver `docs/STATUS-IMPLEMENTACAO.md`).
 
+## NX.1 — autoridade única do anel declarativo
+
+O anel que reescreve `/etc/nixos/ai-managed.nix` tem **uma** implementação:
+
+| Papel | Arquivo |
+|---|---|
+| consumidor privilegiado (único) | `nix/modules/cortex-nix-ring.nix` — define `nosd-nix-apply`, `nosd-nix-rollback` e os watchers `systemd.path` de `/var/lib/nosd/nix-{apply,confirm,rollback}.request` |
+| produtor único dos request files | `python/jarbas_system0/nix_ring_gate.py` — `propose_and_stage()`, `confirm_switch()`, `request_rollback()`, CLI `python -m jarbas_system0.nix_ring_gate` |
+| superfície gerenciada | `nix/modules/ai-managed.nix` (seed; no host vale `/etc/nixos/ai-managed.nix`) |
+| re-export de compatibilidade | `module/cortex-nix-ring.nix` — só `imports` do módulo canônico (dois layouts: checkout e `/etc/nixos/`) |
+| shim de CLI deprecado | `scripts/nx-ring.py` — traduz argv e delega ao gate; sem validação/staging próprios |
+
+Fluxo `G3.2`: `staging` → `nix-apply.request` → `build-vm` → `nixos-rebuild test`
+→ **veredito AETHER** (`POST /v1/aether/verdict` com `x-aether-hitl`,
+`authority: 255`, `verdict_digest == sha256(ai-managed.nix)`) → `nix-confirm.request`
+(TTL 600 s) → `nixos-rebuild switch`. Nada disso roda sem `armRing = true`.
+
+Desenho e matriz fail-closed: `docs/NX1-TWO-PHASE-AETHER.md`.
+
 ## Decisões-chave (detalhes no plano)
 
 - **SQLite → zero** no OpenJarvis (nsgdb + journal hash-chain + JSONL)

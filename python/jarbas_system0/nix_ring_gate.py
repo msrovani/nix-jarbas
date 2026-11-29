@@ -1,5 +1,12 @@
 """NX.1 two-phase Nix ring gate — control plane for nix-jarbas.
 
+AUTORIDADE ÚNICA do anel NX.1 (2026-11-29): este módulo é o **único produtor
+autorizado** de ``nix-{apply,confirm,rollback}.request`` em ``/var/lib/nosd``,
+e ``nix/modules/cortex-nix-ring.nix`` é o **único consumidor privilegiado**
+(``nosd-nix-apply``/``nosd-nix-rollback`` + watchers ``systemd.path``).
+``module/cortex-nix-ring.nix`` é apenas re-export e ``scripts/nx-ring.py`` é um
+shim de CLI que delega para cá: nenhum deles carrega lógica própria.
+
 Porta a arquitetura two-phase do NiX-AIOS (request files + path units +
 helper root) e acopla o veredito AETHER ``POST /v1/aether/verdict``
 (commit f1cc5cf) como barreira fail-closed antes da Fase 2 (switch).
@@ -24,6 +31,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -388,13 +396,16 @@ class NixRingGate:
         _atomic_write(self.confirm_request_path, body)
         return ConfirmResult(True, str(self.confirm_request_path), None, cert_digest, vr, "nix-confirm.request written")
 
+    def request_rollback(self, reason: str = "manual", *, cert_digest: str = "") -> str:
+        """Grava ``nix-rollback.request`` (única porta de rollback do anel)."""
+        body = f"ts={_now()}\nreason={reason}\ncert_digest={cert_digest}\n"
+        _atomic_write(self.rollback_request_path, body)
+        return str(self.rollback_request_path)
+
     def _maybe_rollback(self, emit: bool, cert_digest: str, reason: str) -> str | None:
         if not emit:
             return None
-        ts = _now()
-        body = f"ts={ts}\nreason={reason}\ncert_digest={cert_digest}\n"
-        _atomic_write(self.rollback_request_path, body)
-        return str(self.rollback_request_path)
+        return self.request_rollback(reason, cert_digest=cert_digest)
 
     def confirm_request_expired(self, *, now: int | None = None) -> bool:
         path = self.confirm_request_path
@@ -417,6 +428,178 @@ class NixRingGate:
         return age > self.confirm_ttl_s
 
 
+# ---------------------------------------------------------------------- CLI
+
+
+def _common_parser():
+    import argparse
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--data-dir", default=None, help="estado (default $NOSD_DATA_DIR ou /var/lib/nosd)")
+    common.add_argument("--managed", default=None, help="arquivo gerenciado (default $NOSD_AI_MANAGED_PATH)")
+    common.add_argument("--aether-url", default=None, help="base do AETHER (default $AETHER_URL)")
+    common.add_argument("--json", action="store_true", help="saida em JSON")
+    return common
+
+
+def build_parser():
+    import argparse
+
+    common = _common_parser()
+    parser = argparse.ArgumentParser(
+        prog="jarbas_system0.nix_ring_gate",
+        description="Anel NX.1 two-phase — unico produtor de nix-{apply,confirm,rollback}.request.",
+        parents=[common],
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("validate", "plan", "apply", "confirm"):
+        sp = sub.add_parser(name, parents=[common])
+        sp.add_argument("file")
+        if name == "confirm":
+            sp.add_argument("--hitl", default=os.environ.get("AETHER_HITL_TOKEN", ""))
+            sp.add_argument("--rollback-on-deny", action="store_true")
+    rb = sub.add_parser("rollback", parents=[common])
+    rb.add_argument("--reason", default="manual")
+    sub.add_parser("status", parents=[common])
+    return parser
+
+
+def _gate(args) -> NixRingGate:
+    kw = {}
+    if args.data_dir:
+        kw["data_dir"] = Path(args.data_dir)
+    if args.managed:
+        kw["managed_path"] = Path(args.managed)
+    if args.aether_url:
+        kw["aether_url"] = args.aether_url
+    return NixRingGate(**kw)
+
+
+def _read(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8")
+
+
+def _cmd_validate(args):
+    text = _read(args.file)
+    v = validate_nix_text(text)
+    return (
+        {
+            "ok": v.ok,
+            "sha256": sha256_hex(text.encode("utf-8")),
+            "syntax_checked": v.syntax_checked,
+            "syntax_ok": v.syntax_ok,
+            "errors": list(v.errors),
+        },
+        0 if v.ok else 1,
+    )
+
+
+def _cmd_plan(args):
+    text = _read(args.file)
+    v = validate_nix_text(text)
+    g = _gate(args)
+    armed = nix_ring_armed()
+    return (
+        {
+            "ok": v.ok,
+            "armed": armed,
+            "two_phase": two_phase_enabled(),
+            "staging": str(g.staging_path),
+            "would_write_apply_request": v.ok and armed,
+            "sha256": sha256_hex(text.encode("utf-8")),
+            "errors": list(v.errors),
+        },
+        0 if v.ok else 1,
+    )
+
+
+def _cmd_apply(args):
+    r = _gate(args).propose_and_stage(_read(args.file))
+    return (
+        {
+            "ok": r.ok,
+            "staging_path": r.staging_path,
+            "apply_request_path": r.apply_request_path,
+            "cert_digest": r.cert_digest,
+            "note": r.note,
+            "errors": list(r.validation.errors),
+            "syntax_checked": r.validation.syntax_checked,
+        },
+        0 if r.ok else 1,
+    )
+
+
+def _cmd_confirm(args):
+    r = _gate(args).confirm_switch(args.file, args.hitl, emit_rollback_on_deny=args.rollback_on_deny)
+    v = r.verdict
+    return (
+        {
+            "ok": r.ok,
+            "confirm_request_path": r.confirm_request_path,
+            "rollback_request_path": r.rollback_request_path,
+            "cert_digest": r.cert_digest,
+            "http_status": v.http_status,
+            "verdict": v.verdict,
+            "effect_allowed": v.effect_allowed,
+            "reason": v.reason,
+            "note": r.note,
+        },
+        0 if r.ok else 1,
+    )
+
+
+def _cmd_rollback(args):
+    path = _gate(args).request_rollback(args.reason)
+    return ({"ok": True, "rollback_request_path": path}, 0)
+
+
+def _cmd_status(args):
+    g = _gate(args)
+    return (
+        {
+            "data_dir": str(g.data_dir),
+            "managed": str(g.managed_path),
+            "armed": nix_ring_armed(),
+            "staging": g.staging_path.exists(),
+            "apply_request": g.apply_request_path.exists(),
+            "confirm_request": g.confirm_request_path.exists(),
+            "confirm_expired": g.confirm_request_expired(),
+            "rollback_request": g.rollback_request_path.exists(),
+        },
+        0,
+    )
+
+
+_HANDLERS = {
+    "validate": _cmd_validate,
+    "plan": _cmd_plan,
+    "apply": _cmd_apply,
+    "confirm": _cmd_confirm,
+    "rollback": _cmd_rollback,
+    "status": _cmd_status,
+}
+
+
+def cli(argv: list[str] | None = None) -> int:
+    """Entrada unica do anel (usada tambem pelo shim scripts/nx-ring.py)."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # pragma: no cover - console sem reconfigure
+        pass
+    args = build_parser().parse_args(argv)
+    payload, code = _HANDLERS[args.cmd](args)
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    else:
+        for key, value in payload.items():
+            print(f"{key}: {value}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())
+
+
 __all__ = [
     "CONFIRM_TTL_S",
     "ConfirmResult",
@@ -425,6 +608,8 @@ __all__ = [
     "StageResult",
     "ValidationResult",
     "VerdictResult",
+    "build_parser",
+    "cli",
     "fetch_aether_verdict",
     "nix_ring_armed",
     "require_hitl_confirm",

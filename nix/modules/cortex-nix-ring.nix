@@ -1,5 +1,13 @@
 # cortex-nix-ring.nix — anel declarativo NX.1 two-phase (JARBAS).
 #
+# AUTORIDADE ÚNICA (2026-11-29): este arquivo é o **único** consumidor
+# privilegiado do anel — só ele define `nosd-nix-apply`, `nosd-nix-rollback`
+# e os watchers de `/var/lib/nosd/nix-{apply,confirm,rollback}.request`.
+# O único produtor autorizado desses request files é
+# `python/jarbas_system0/nix_ring_gate.py` (propose_and_stage / confirm_switch /
+# request_rollback). `module/cortex-nix-ring.nix` é apenas um re-export e
+# `scripts/nx-ring.py` é um shim de CLI: nenhum dos dois carrega lógica.
+#
 # Modelo portado do NiX-AIOS (2f18f2a), adaptado para nix-jarbas:
 # - o agente/daemon NÃO executa nixos-rebuild; ele escreve request files em
 #   /var/lib/nosd.
@@ -18,6 +26,10 @@ let
   cfg = config.services.jarbasCortexRing;
   dataDir = cfg.stateDir;
   managedFile = cfg.managedFile;
+
+  # Fixo de propósito: `imports` é avaliado antes das opções (mesmo motivo do
+  # módulo legado). Quem mudar `managedFile` importa o arquivo por conta própria.
+  defaultManaged = "/etc/nixos/ai-managed.nix";
 
   applyScript = pkgs.writeShellScript "nosd-nix-apply" ''
     set -euo pipefail
@@ -190,6 +202,10 @@ let
   '';
 in
 {
+  # A superfície gerenciada só entra no sistema se existir; o anel a cria no
+  # primeiro apply (seed em nix/modules/ai-managed.nix, copiado pelo deploy).
+  imports = lib.optional (builtins.pathExists defaultManaged) defaultManaged;
+
   options.services.jarbasCortexRing = {
     enable = lib.mkEnableOption "Anel declarativo NX.1 two-phase com gate AETHER";
 

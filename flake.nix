@@ -91,7 +91,7 @@
         ./module/organismo.nix
         ./module/services.nix
         ./module/aether-service.nix
-        # NX.1: anel declarativo (inerte ate `services.jarbas-cortex-ring.enable`)
+        # NX.1: anel declarativo (re-export; inerte ate `services.jarbasCortexRing.armRing`)
         ./module/cortex-nix-ring.nix
         ./module/live-usb.nix
         {

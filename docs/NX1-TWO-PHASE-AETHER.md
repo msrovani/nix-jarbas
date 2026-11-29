@@ -4,28 +4,48 @@ Implementado em 2026-11-29 (commit `2378bc6`) a partir da planta do
 `NiX-AIOS` (`2f18f2a`, read-only) e do gate `AETHER` (`f1cc5cf`,
 `POST /v1/aether/verdict`).
 
-## Por que dois anéis
+## Autoridade única (consolidação de 2026-11-29)
 
-O repo já tinha `module/cortex-nix-ring.nix` (opções `services.jarbas-cortex-ring`),
-que chama `scripts/nx-ring.py` e faz um fluxo **single-phase**:
-`validate → build-vm → token HITL → instalação atômica → switch → guard 30 s`.
+O repo chegou a ter dois anéis: o legado `module/cortex-nix-ring.nix` +
+`scripts/nx-ring.py` (single-phase: `validate → build-vm → token HITL →
+instalação atômica → switch → guard de 30 s`) e o two-phase em `nix/modules/`
++ `nix_ring_gate.py`. Dois donos de `/etc/nixos/ai-managed.nix` e dois
+escritores de request file era um bypass em potencial, então o legado foi
+**removido como lógica** — sem duplicação:
 
-O anel novo em `nix/modules/` **não substitui** aquele arquivo e **não está
-importado** por `module/configuration.nix` nem por `flake.nix`
-(`nixosModules`). Ele é opt-in: `services.jarbasCortexRing.enable = true`.
-Isso é deliberado — o default é off, o ring é desarmado e nada roda até
-existir decisão explícita de armar.
+| Papel | Arquivo |
+|---|---|
+| consumidor privilegiado (único) | `nix/modules/cortex-nix-ring.nix` |
+| produtor único dos request files | `python/jarbas_system0/nix_ring_gate.py` |
+| superfície gerenciada | `nix/modules/ai-managed.nix` (seed) |
+| re-export (compatibilidade de import) | `module/cortex-nix-ring.nix` — só localiza o módulo canônico e faz `imports = [ … ]`; não define opções, units nem assertions |
+| shim de CLI deprecado | `scripts/nx-ring.py` — ~35 linhas: `sys.path` + aviso em `stderr` + `nix_ring_gate.cli()` |
 
-| | legado (`module/`) | NX.1 two-phase (`nix/modules/`) |
-|---|---|---|
-| prefixo de opções | `services.jarbas-cortex-ring` | `services.jarbasCortexRing` |
-| executor | `scripts/nx-ring.py` (CLI Python) | helpers shell `nosd-nix-apply` / `nosd-nix-rollback` |
-| gatilho | chamada do CLI | `systemd.path` em `nix-{apply,confirm,rollback}.request` |
-| switch | imediato após HITL local | só na Fase 2, com recibo de veredito AETHER |
-| rollback | guard de 30 s | `nix-rollback.request` (explícito) |
+O re-export procura `nix/modules/cortex-nix-ring.nix` em dois layouts:
 
-Os dois podem coexistir no repo (arquivos distintos); **não** importe ambos no
-mesmo `configuration.nix` sem decidir qual é o dono de `/etc/nixos/ai-managed.nix`.
+- `../nix/modules/cortex-nix-ring.nix` — checkout (`module/` ao lado de `nix/`);
+- `./nix/modules/cortex-nix-ring.nix` — deploy achatado em `/etc/nixos/`, para
+  onde `scripts/f2-wire-organismo.sh` e `scripts/f3-rebuild.sh` copiam
+  `nix/modules/*.nix` para `/etc/nixos/nix/modules/`.
+
+Se nenhum existir, o módulo falha no eval com mensagem explícita em vez de
+avaliar um anel pela metade.
+
+### O que mudou no comportamento
+
+- **Opção renomeada:** `services.jarbas-cortex-ring.*` → `services.jarbasCortexRing.*`.
+  `module/configuration.nix` já usa `services.jarbasCortexRing.enable = true`
+  (inerte: `armRing = false`).
+- **Guard de 30 s sai:** o `nosd-post-switch-guard` (service+timer) e o pacote
+  `jarvis-nx-ring` não existem mais. O rollback passou a ser explícito:
+  `nix-rollback.request` (emitido pelo gate ou por `request_rollback()`), e a
+  barreira antes do switch é o veredito AETHER — não uma janela de score.
+- **Seed sem sobrescrita:** os deploys só copiam `nix/modules/ai-managed.nix`
+  para `/etc/nixos/ai-managed.nix` **se o arquivo ainda não existir**; antes o
+  `cp module/*.nix /etc/nixos/` reescrevia a superfície aprovada a cada deploy.
+- **Import condicional preservado:** o módulo canônico importa
+  `/etc/nixos/ai-managed.nix` apenas quando ele existe (path fixo, porque
+  `imports` é avaliado antes das opções).
 
 ## Máquina de estados
 
@@ -131,11 +151,9 @@ Variáveis de ambiente lidas: `NOSD_DATA_DIR`, `NOSD_AI_MANAGED_PATH`,
 
 ```nix
 # /etc/nixos/configuration.nix
-imports = [ ./cortex-nix-ring.nix ];          # copie nix/modules/cortex-nix-ring.nix
-services.jarbasCortexRing = {
-  enable = true;
-  # armRing/autoSwitch/buildVmFirst/twoPhase ficam nos defaults fail-closed
-};
+imports = [ ./cortex-nix-ring.nix ];   # re-export; no checkout é ../nix/modules/
+services.jarbasCortexRing.enable = true;   # já é o estado deste repo
+# armRing/autoSwitch/buildVmFirst/twoPhase ficam nos defaults fail-closed
 ```
 
 Para armar de verdade é preciso `armRing = true` (exporta `NOSD_NIX_RING=1`
@@ -148,13 +166,19 @@ helper ignora o pedido e o gate não escreve `nix-confirm.request`.
 python -m unittest discover -s python/jarbas_system0/tests -v
 ```
 
-10 casos em `tests/test_nix_ring_gate.py`: allowlist (`boot.loader`,
+16 casos: 10 em `tests/test_nix_ring_gate.py` e 6 em `tests/test_nx_ring_shim.py`
+(wrapper `scripts/nx-ring.py`: aviso de depreciação, `validate`/`apply`
+desarmado e armado, `confirm` sem HITL, `rollback`/`status`). O gate cobre allowlist (`boot.loader`,
 `openssh`), fluxo completo 200/`Act` (com asserção do header e do payload),
 bloqueio sob 403/`Abstain`/`Propose`/offline/token ausente, TTL 600 s e
 emissão de rollback. O `opener` HTTP é injetado — nenhum teste depende de um
 AETHER real nem de `nix` instalado (`parse_cmd=None`).
 
 ## Limites honestos
+
+- O `nixos-rebuild` do host **não** foi rodado depois da consolidação: a troca
+  de opção (`services.jarbasCortexRing.enable = true`) e o re-export só foram
+  verificados por `nix-instantiate --parse`, não por eval completo.
 
 - `nixos-rebuild build-vm/test/switch` **não** foram executados: só o parse
   (`nix-instantiate --parse` via WSL NixOS) foi provado neste host Windows.

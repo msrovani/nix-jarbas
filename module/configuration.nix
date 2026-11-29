@@ -49,10 +49,12 @@
   services.jarbas-openjarvis.enable = true;
   # Fase 3: AETHER api (:8100) — roteamento aprendido (I3)
   services.aether-api.enable = true;
-  # NX.1: anel declarativo — unica superficie que o organismo reescreve e
-  # sempre com token HITL (authority 255) + guard de 30 s. Precisa de
-  # scripts/nx-ring.py em /etc/nixos/scripts/ (os deploys copiam).
-  services.jarbas-cortex-ring.enable = true;
+  # NX.1: anel declarativo two-phase — unica superficie que o organismo
+  # reescreve. Implementacao unica em nix/modules/cortex-nix-ring.nix
+  # (./cortex-nix-ring.nix e so re-export) e produtor unico dos request
+  # files em python/jarbas_system0/nix_ring_gate.py. Inerte ate
+  # services.jarbasCortexRing.armRing = true + veredito AETHER (255).
+  services.jarbasCortexRing.enable = true;
   # Fase 7: llmfit (binário manylinux via uv tool) — model-fit p/ o HW
   programs.nix-ld.enable = true;
   programs.nix-ld.libraries = with pkgs; [ stdenv.cc.cc.lib zlib ];
