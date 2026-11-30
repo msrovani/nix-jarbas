@@ -30,7 +30,7 @@ JARBAS/
 │   └── services.nix         # jarvis-backend + jarvis-frontend (systemd, hardened)
 ├── OpenJarvis/              # clone do upstream (ignorado pelo git — patches no PLANO §10)
 ├── nix/modules/            # NX.1 two-phase (request files + gate AETHER) — opt-in, off por default
-├── python/jarbas_system0/  # system0 (S0/gates) + nix_ring_gate + runtime_bridge — 64 testes
+├── python/jarbas_system0/  # system0 (S0/gates) + nix_ring_gate + runtime_bridge — 70 testes
 ├── .envrc                   # use nix (direnv)
 └── scripts/                 # f0-*/f1-* (automação das fases)
 ```

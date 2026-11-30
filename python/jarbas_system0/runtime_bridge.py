@@ -88,9 +88,10 @@ class HitlCard:
     card_id: str
     reason: str
     staged_path: str
-    cert_digest: str
+    staging_digest: str
     created_at: float
     expires_at: float
+    cert_digest: str = ""
     diff_preview: str = ""
     status: str = CARD_PENDING
     apply_request_path: str | None = None
@@ -109,7 +110,8 @@ class HitlCard:
             "card_id": self.card_id,
             "reason": self.reason,
             "staged_path": self.staged_path,
-            "cert_digest": self.cert_digest,
+            "staging_digest": self.staging_digest,
+            "cert_digest": self.cert_digest or None,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "ttl_remaining_s": self.ttl_remaining(moment),
@@ -121,13 +123,18 @@ class HitlCard:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "HitlCard":
+        staging = str(raw.get("staging_digest") or raw.get("cert_digest", ""))
+        # Cards antigos gravavam o digest do staging em ``cert_digest``; a
+        # migração não inventa certificado: fica vazio e a Fase 2 exige o S0.
+        cert = str(raw.get("cert_digest", "")) if raw.get("staging_digest") else ""
         return cls(
             card_id=str(raw["card_id"]),
             reason=str(raw.get("reason", "")),
             staged_path=str(raw["staged_path"]),
-            cert_digest=str(raw.get("cert_digest", "")),
+            staging_digest=staging,
             created_at=float(raw.get("created_at", 0.0)),
             expires_at=float(raw.get("expires_at", 0.0)),
+            cert_digest=cert,
             diff_preview=str(raw.get("diff_preview", "")),
             status=str(raw.get("status", CARD_PENDING)),
             apply_request_path=raw.get("apply_request_path"),
@@ -142,6 +149,14 @@ def _atomic_write(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
     os.replace(tmp, path)
+
+
+def _signed_cert_digest(view: Any) -> str | None:
+    """``cert_digest`` do S0 publicado pelo AETHER; digest zerado é ausência."""
+    digest = getattr(view, "cert_digest", None)
+    if not digest or set(str(digest)) == {"0"}:
+        return None
+    return str(digest)
 
 
 def _diff_preview(previous: str, candidate: str) -> str:
@@ -300,13 +315,14 @@ class JarbasRuntimeBridge:
         arm_ring: bool | None = None,
     ) -> dict[str, Any]:
         """Valida + staging e cria o card HITL pendente (nada é confirmado)."""
+        view = self.view()
         result = self.gate.propose_and_stage(nix_text, arm_ring=arm_ring)
         if not result.ok:
             return {
                 "ok": False,
                 "error": "validation_failed",
                 "errors": list(result.validation.errors),
-                "cert_digest": result.cert_digest,
+                "staging_digest": result.staging_digest,
             }
 
         previous = ""
@@ -321,8 +337,9 @@ class JarbasRuntimeBridge:
             card_id=uuid.uuid4().hex[:12],
             reason=reason or "sem motivo declarado",
             staged_path=str(result.staging_path),
-            cert_digest=result.cert_digest,
+            staging_digest=result.staging_digest,
             created_at=now,
+            cert_digest=_signed_cert_digest(view) or "",
             expires_at=now + self.confirm_ttl_s,
             diff_preview=_diff_preview(previous, nix_text),
             apply_request_path=result.apply_request_path,
@@ -362,7 +379,12 @@ class JarbasRuntimeBridge:
         *,
         emit_rollback_on_deny: bool = False,
     ) -> dict[str, Any]:
-        """Só grava ``nix-confirm.request`` com veredito ``200/Act``."""
+        """Só grava ``nix-confirm.request`` com veredito ``200/Act``.
+
+        A evidência enviada à Fase 2 é o ``cert_digest`` do S0 que o AETHER
+        publicou (não o digest do staging). Sem S0 assinado não há veredito
+        possível: recusa antes de qualquer chamada de rede.
+        """
         now = self.clock()
         self._expire_stale(now)
         card = self._require(card_id)
@@ -373,9 +395,32 @@ class JarbasRuntimeBridge:
                 "card": card.as_dict(now),
             }
 
+        cert = _signed_cert_digest(self.view())
+        if cert is None:
+            reason = "s0 certificate unavailable (fail-closed)"
+            card.attempts.append(
+                {
+                    "at": now,
+                    "http_status": None,
+                    "verdict": None,
+                    "effect_allowed": None,
+                    "reason": reason,
+                    "note": "nix-confirm.request not written",
+                }
+            )
+            self._save_cards()
+            return {
+                "ok": False,
+                "error": "no_s0_certificate",
+                "card": card.as_dict(now),
+                "reason": reason,
+                "note": "fail-closed: sem cert_digest do S0 não há evidência para o AETHER",
+            }
+
         confirm = self.gate.confirm_switch(
             card.staged_path,
             hitl_token,
+            cert_digest=cert,
             emit_rollback_on_deny=emit_rollback_on_deny,
         )
         attempt = {
@@ -401,6 +446,7 @@ class JarbasRuntimeBridge:
             "card": card.as_dict(now),
             "confirm_request_path": confirm.confirm_request_path,
             "rollback_request_path": confirm.rollback_request_path,
+            "staging_digest": confirm.staging_digest,
             "cert_digest": confirm.cert_digest,
             "http_status": confirm.verdict.http_status,
             "verdict": confirm.verdict.verdict,
@@ -420,7 +466,9 @@ class JarbasRuntimeBridge:
         rollback_request_path = None
         if rollback:
             rollback_request_path = self.gate.request_rollback(
-                f"hitl_rejected:{card.card_id}", cert_digest=card.cert_digest
+                f"hitl_rejected:{card.card_id}",
+                cert_digest=card.cert_digest,
+                staging_digest=card.staging_digest,
             )
         self._save_cards()
         return {

@@ -9,7 +9,7 @@ files por conta própria.
     python scripts/nx-ring.py validate FILE [--json]
     python scripts/nx-ring.py plan FILE [--json]
     python scripts/nx-ring.py apply FILE [--data-dir DIR] [--json]
-    python scripts/nx-ring.py confirm FILE --hitl TOKEN [--data-dir DIR] [--rollback-on-deny]
+    python scripts/nx-ring.py confirm FILE --hitl TOKEN --cert-digest SHA [--data-dir DIR] [--rollback-on-deny]
     python scripts/nx-ring.py rollback [--reason TEXTO] [--data-dir DIR]
     python scripts/nx-ring.py status [--data-dir DIR]
 

@@ -37,15 +37,24 @@ class _Resp:
         return False
 
 
-def _opener(status: int, body: dict | None):
+S0_CERT = "ab" * 32
+
+
+def _opener(status: int, body: dict | None, *, echo_cert: bool = True):
     def _open(req, timeout=0):
         # expõe o request para inspeção via atributo
         _open.last_request = req
         _open.last_headers = {k.lower(): v for k, v in req.header_items()}
         _open.last_body = json.loads(req.data.decode("utf-8"))
+        presented = dict(body or {})
+        # AETHER real: ecoa o cert_digest e devolve a postura quando há S0.
+        sent = _open.last_body.get("cert_digest")
+        if echo_cert and sent:
+            presented.setdefault("cert_digest", sent)
+            presented.setdefault("posture", "Normal")
         if 400 <= status:
-            raise urllib.error.HTTPError(req.full_url, status, "err", hdrs=None, fp=io.BytesIO(json.dumps(body or {}).encode("utf-8")))
-        return _Resp(status, body)
+            raise urllib.error.HTTPError(req.full_url, status, "err", hdrs=None, fp=io.BytesIO(json.dumps(presented).encode("utf-8")))
+        return _Resp(status, presented)
 
     _open.last_request = None
     _open.last_headers = {}
@@ -114,23 +123,29 @@ class NixRingGateTests(unittest.TestCase):
         req = (self.data_dir / "nix-apply.request").read_text(encoding="utf-8")
         self.assertIn(f"staging={g.staging_path}", req)
 
-        confirm = g.confirm_switch(g.staging_path, "dev-hitl-255")
+        staging_digest = sha256_hex(nix.encode("utf-8"))
+        confirm = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
         self.assertTrue(confirm.ok, confirm.note)
         self.assertEqual(confirm.verdict.http_status, 200)
         self.assertEqual(confirm.verdict.verdict, "Act")
         self.assertTrue(confirm.verdict.effect_allowed)
+        self.assertEqual(confirm.cert_digest, S0_CERT)
+        self.assertEqual(confirm.staging_digest, staging_digest)
         self.assertTrue((self.data_dir / "nix-confirm.request").exists())
         confirm_body = (self.data_dir / "nix-confirm.request").read_text(encoding="utf-8")
         self.assertIn("verdict=Act", confirm_body)
         self.assertIn("effect_allowed=true", confirm_body)
-        self.assertIn(f"verdict_digest={sha256_hex(nix.encode('utf-8'))}", confirm_body)
+        self.assertIn(f"verdict_digest={staging_digest}", confirm_body)
+        self.assertIn(f"staging_digest={staging_digest}", confirm_body)
+        self.assertIn(f"cert_digest={S0_CERT}", confirm_body)
 
-        # request enviado ao AETHER
+        # request enviado ao AETHER: certificado do S0 + artefato separado
         self.assertEqual(op.last_headers.get("x-aether-hitl"), "dev-hitl-255")
         self.assertEqual(op.last_body["kind"], "action")
         self.assertEqual(op.last_body["authority"], 255)
         self.assertEqual(op.last_body["effect"], "irreversible")
-        self.assertEqual(op.last_body["cert_digest"], sha256_hex(nix.encode("utf-8")))
+        self.assertEqual(op.last_body["cert_digest"], S0_CERT)
+        self.assertEqual(op.last_body["artifact_digest"], staging_digest)
         self.assertEqual(op.last_body["violations"], 0)
 
     # 3) bloqueios Fase 2
@@ -139,7 +154,7 @@ class NixRingGateTests(unittest.TestCase):
         g = self.gate(opener=op)
         nix = self.valid_nix()
         g.propose_and_stage(nix, arm_ring=True)
-        r = g.confirm_switch(g.staging_path, "token-ausente-ou-errado")
+        r = g.confirm_switch(g.staging_path, "token-ausente-ou-errado", cert_digest=S0_CERT)
         self.assertFalse(r.ok)
         self.assertEqual(r.verdict.http_status, 403)
         self.assertEqual(r.verdict.verdict, "Propose")
@@ -150,7 +165,7 @@ class NixRingGateTests(unittest.TestCase):
         g = self.gate(opener=op)
         nix = self.valid_nix()
         g.propose_and_stage(nix, arm_ring=True)
-        r = g.confirm_switch(g.staging_path, "dev-hitl-255")
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
         self.assertFalse(r.ok)
         self.assertEqual(r.verdict.verdict, "Abstain")
         self.assertFalse(r.verdict.effect_allowed)
@@ -161,7 +176,7 @@ class NixRingGateTests(unittest.TestCase):
         g = self.gate(opener=op)
         nix = self.valid_nix()
         g.propose_and_stage(nix, arm_ring=True)
-        r = g.confirm_switch(g.staging_path, "dev-hitl-255")
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
         self.assertFalse(r.ok)
         self.assertEqual(r.verdict.verdict, "Propose")
         self.assertFalse((self.data_dir / "nix-confirm.request").exists())
@@ -173,7 +188,7 @@ class NixRingGateTests(unittest.TestCase):
         g = self.gate(opener=offline)
         nix = self.valid_nix()
         g.propose_and_stage(nix, arm_ring=True)
-        r = g.confirm_switch(g.staging_path, "dev-hitl-255")
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
         self.assertFalse(r.ok)
         self.assertIsNone(r.verdict.http_status)
         self.assertIn("failed", r.verdict.reason)
@@ -185,7 +200,7 @@ class NixRingGateTests(unittest.TestCase):
         g = self.gate(opener=op)
         nix = self.valid_nix()
         g.propose_and_stage(nix, arm_ring=True)
-        r = g.confirm_switch(g.staging_path, "dev-hitl-255")
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
         self.assertTrue(r.ok)
         confirm_path = self.data_dir / "nix-confirm.request"
         self.assertTrue(confirm_path.exists())
@@ -201,25 +216,71 @@ class NixRingGateTests(unittest.TestCase):
         g = self.gate(opener=op)
         nix = self.valid_nix()
         g.propose_and_stage(nix, arm_ring=True)
-        r = g.confirm_switch(g.staging_path, "dev-hitl-255", emit_rollback_on_deny=True)
+        r = g.confirm_switch(
+            g.staging_path, "dev-hitl-255", cert_digest=S0_CERT, emit_rollback_on_deny=True
+        )
         self.assertFalse(r.ok)
         self.assertFalse((self.data_dir / "nix-confirm.request").exists())
         self.assertIsNotNone(r.rollback_request_path)
         self.assertTrue((self.data_dir / "nix-rollback.request").exists())
         rb = (self.data_dir / "nix-rollback.request").read_text(encoding="utf-8")
         self.assertIn("reason=", rb)
-        self.assertIn(f"cert_digest={sha256_hex(nix.encode('utf-8'))}", rb)
+        self.assertIn(f"cert_digest={S0_CERT}", rb)
+        self.assertIn(f"staging_digest={sha256_hex(nix.encode('utf-8'))}", rb)
 
     def test_nao_escreve_confirm_sem_hitl_token(self) -> None:
         op = _opener(200, {"verdict": "Act", "effect_allowed": True})
         g = self.gate(opener=op)
         nix = self.valid_nix()
         g.propose_and_stage(nix, arm_ring=True)
-        r = g.confirm_switch(g.staging_path, "")
+        r = g.confirm_switch(g.staging_path, "", cert_digest=S0_CERT)
         self.assertFalse(r.ok)
         self.assertEqual(r.verdict.reason, "missing hitl_token")
         self.assertFalse((self.data_dir / "nix-confirm.request").exists())
         self.assertIsNone(op.last_request)  # fail-closed antes de chamar rede
+
+    # 3b) evidência: certificado do S0, não o digest do staging
+    def test_confirm_sem_certificado_do_s0_nao_chama_rede(self) -> None:
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True})
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255")
+        self.assertFalse(r.ok)
+        self.assertIn("certificado", r.note)
+        self.assertIsNone(op.last_request)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_cert_digest_malformado_nao_chama_rede(self) -> None:
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True})
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest="nao-hex")
+        self.assertFalse(r.ok)
+        self.assertIn("cert_digest", r.note)
+        self.assertIsNone(op.last_request)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_cert_digest_nao_ecoado_nao_escreve_confirm(self) -> None:
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True}, echo_cert=False)
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertFalse(r.ok)
+        self.assertIn("não ecoado", r.verdict.reason)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_act_sem_postura_medida_e_recusado(self) -> None:
+        def opener(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            # ecoa o certificado mas não mediu postura (S0 ausente na borda)
+            return _Resp(200, {"verdict": "Act", "effect_allowed": True, "cert_digest": body["cert_digest"], "posture": None})
+
+        g = self.gate(opener=opener)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertFalse(r.ok)
+        self.assertIn("postura", r.verdict.reason)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
 
 
 if __name__ == "__main__":

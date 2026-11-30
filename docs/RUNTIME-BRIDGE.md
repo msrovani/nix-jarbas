@@ -49,17 +49,25 @@ dele.
 |---|---|
 | `card_id` | id curto (12 hex) |
 | `staged_path` / `apply_request_path` | staging e o request da Fase 1 |
-| `cert_digest` | `sha256` do staging em UTF-8/LF |
+| `staging_digest` | `sha256` do staging em UTF-8/LF (vínculo do conteúdo) |
+| `cert_digest` | `S0Snapshot.cert_digest` do frame publicado pelo AETHER no momento da proposta (roda a cada frame; a Fase 2 usa o certificado corrente) |
 | `diff_preview` | diff unificado contra o `ai-managed.nix` atual (≤40 linhas) |
 | `expires_at` / `ttl_remaining_s` | TTL de 600 s (o mesmo `CONFIRM_TTL_S` do gate) |
 | `attempts` | cada tentativa de aprovação (HTTP, veredito, motivo) |
 
 `approve_hitl_card(card_id, token)` só chama `confirm_switch` — e só um
-`HTTP 200 + verdict == "Act" + effect_allowed == true` marca o card como
-`confirmed` e grava `nix-confirm.request`. `403`/`Propose`/timeout **não** são
-terminais: o card segue `pending` enquanto o TTL não vence. Sem token, o gate
-falha antes de qualquer chamada de rede. `reject_hitl_card` marca `rejected` e
-grava `nix-rollback.request`.
+`HTTP 200 + verdict == "Act" + effect_allowed == true` **com eco do
+`cert_digest` e `posture` medida** marca o card como `confirmed` e grava
+`nix-confirm.request`. `403`/`Propose`/timeout **não** são terminais: o card
+segue `pending` enquanto o TTL não vence. `reject_hitl_card` marca `rejected`
+e grava `nix-rollback.request`.
+
+A evidência da Fase 2 é o **certificado do S0**, não o digest do staging: o
+AETHER só confere o formato de `cert_digest` (ver
+[`NX1-TWO-PHASE-AETHER.md`](NX1-TWO-PHASE-AETHER.md#o-que-o-aether-verifica-de-fato-auditoria-em-f1cc5cf)),
+então o bridge recusa antes da rede quando o S0 não tem certificado (digest
+zerado conta como ausente) e o gate exige o eco do valor enviado. O conteúdo
+continua amarrado em `staging_digest`/`verdict_digest`.
 
 TTL vencido ⇒ card `expired`, `nix-confirm.request` nunca escrito.
 
@@ -101,6 +109,7 @@ Opções compartilhadas dos subcomandos: `--data-dir`, `--managed`, `--cards`,
 | `status` (ponte) | postura `DeepFocus`, `signed=true`, `admission=allow`, `cert_digest` do S0 |
 | `nix-propose --arm-ring` | card `8b0c14c06359`, `ttl=600`, `nix-apply.request` escrito |
 | `nix-approve` sem token | bloqueado **antes da rede**: `missing hitl_token` |
+| `nix-approve` com S0 sem certificado | bloqueado **antes da rede**: `no_s0_certificate` (fail-closed) |
 | `nix-approve --hitl-token errado` | `HTTP 403`, `verdict=Propose`, `nix-confirm.request` **não** escrito |
 | `nix-approve --hitl-token smoke-hitl-token` | `HTTP 200`, `verdict=Act`, `effect_allowed=true` → `nix-confirm.request` com `verdict_digest` = sha256 do staging |
 | `nix-reject` | card `rejected`, `nix-rollback.request` com `reason=hitl_rejected:<id>` |

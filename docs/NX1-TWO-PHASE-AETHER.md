@@ -59,10 +59,15 @@ propose_and_stage(text)
   helper root: cópia p/ /etc/nixos/ai-managed.nix → build-vm → nixos-rebuild test
         │        (bootloader e geração padrão intactos)
         ▼
-confirm_switch(staged_path, hitl_token)
-  ├─ cert_digest = sha256(staging)
-  ├─ POST /v1/aether/verdict  + x-aether-hitl
-  └─ só se HTTP 200 + verdict=="Act" + effect_allowed==true → nix-confirm.request
+confirm_switch(staged_path, hitl_token, cert_digest=<S0Snapshot.cert_digest>)
+  ├─ staging_digest = sha256(staging)     (vínculo do conteúdo, não evidência)
+  ├─ cert_digest    = S0Snapshot.cert_digest lido do frame publicado pelo AETHER
+  ├─ recusa local se não houver certificado ou se não for sha256 hex (64)
+  ├─ POST /v1/aether/verdict + x-aether-hitl
+  │     {cert_digest, artifact_digest}; artifact_digest é só auditoria — a
+  │     borda atual ignora chaves desconhecidas
+  └─ só se HTTP 200 + verdict=="Act" + effect_allowed==true
+     + eco do cert_digest + posture medida (não nula) → nix-confirm.request
         │
         ▼  systemd.path nosd-nix-apply (de novo)
   helper root: confere ts (TTL 600 s) + verdict_digest == sha256(/etc/nixos/ai-managed.nix)
@@ -86,7 +91,9 @@ ts=1795992540
 
 ```
 ts=1795992540
-verdict_digest=32c2b56f…           # sha256 do staging aprovado
+cert_digest=aa1559db…              # S0Snapshot.cert_digest (evidência assinada)
+staging_digest=32c2b56f…           # sha256 do staging aprovado
+verdict_digest=32c2b56f…           # contrato do helper (== sha256 do alvo)
 verdict=Act
 effect_allowed=true
 authority=255
@@ -97,7 +104,8 @@ authority=255
 ```
 ts=1795992540
 reason=denied: http=200 verdict=Propose effect_allowed=False
-cert_digest=32c2b56f…
+cert_digest=aa1559db…              # certificado do S0 (vazio se não havia)
+staging_digest=32c2b56f…           # sha256 do staging recusado
 ```
 
 O helper lê por `grep '^campo='`, então a **ordem das linhas não importa**;
@@ -115,9 +123,52 @@ a ausência de qualquer campo obrigatório é fail-closed.
 | token HITL vazio | **não** (falha antes da rede) | bloqueada |
 | `ts` expirado (> 600 s) | removido pelo helper | bloqueada |
 | `verdict_digest` ≠ sha256 do alvo | removido pelo helper | bloqueada |
+| `cert_digest` do S0 ausente/zerado | **não** (falha antes da rede) | bloqueada |
+| `cert_digest` não é sha256 hex de 64 | **não** (falha antes da rede) | bloqueada |
+| resposta sem eco do `cert_digest` | **não** | bloqueada |
+| resposta com `posture: null` | **não** | bloqueada |
 
 Defesa em profundidade: o gate decide *se escreve* o pedido; o helper root
 decide *se executa* o switch. Nenhum dos dois confia no outro.
+
+### O que o AETHER verifica de fato (auditoria em `f1cc5cf`)
+
+Lido em `src/api/mod.rs` (`verdict_route`, ~linha 2321) e `src/core/verdict.rs`:
+
+| Campo | O que o AETHER faz |
+|---|---|
+| `x-aether-hitl` | **verifica** segredo server-side quando `authority >= 255`; sem ele, `403` + `Propose/needs_hitl` |
+| `cert_digest` | **só formato**: 64 hex (`~2338-2344`) → vira `has_certificate: cert_digest.is_some()` (`~2422`); nunca é comparado com o certificado do S0 |
+| `has_certificate` | único uso em `verdict_derive`: sem ele o veredito é `Abstain/no_evidence` (`verdict.rs:219`) |
+| `posture` | derivada do S0 **do servidor**, nunca do cliente; S0 ausente ⇒ `Abstain` + `posture: null` |
+| eco na resposta | devolve o mesmo `cert_digest` recebido, sem assinar nada |
+| `effect_allowed` | invariante `verdict == Act && effect_allowed(authority, effect, posture)` |
+
+Conclusão: **a borda do AETHER não amarra o veredito ao certificado que ele
+próprio assinou no S0.** Um `cert_digest` inventado, desde que tenha 64
+caracteres hex, satisfaz `has_certificate`. Por isso o vínculo é feito no
+nosso lado:
+
+1. o `cert_digest` enviado é o do `S0Snapshot` (offset 40, 32 B) — o dado que o
+   próprio AETHER publica em `aether_s0.bin` (governor: `sha256(frame32)`);
+2. o gate exige que a resposta **ecoe** exatamente esse digest;
+3. exige `posture` não nula (o AETHER mediu) — sem S0 ele responde
+   `Abstain/posture=null`;
+4. sem certificado ou com valor malformado o gate recusa **antes da rede**;
+5. o conteúdo continua amarrado no `verdict_digest` que o helper root confere
+   contra `sha256(/etc/nixos/ai-managed.nix)`.
+
+Medido no smoke (2026-11-30): o `cert_digest` **roda a cada frame**
+(`aether-governor`: `sha256(frame32)`), então ele identifica o *quadro* contra o
+qual o veredito foi emitido, não uma identidade longa do host. Comparar o
+certificado da proposta com o do confirm não é invariante — cada um registra o
+seu momento.
+
+O que ainda **não** é criptográfico: o S0 só tem CRC32 de `[0..76]`, então a
+amarração é de consistência (o cliente usa o digest que o servidor publicou),
+não de assinatura. Fechar isso exigiria o AETHER comparar o `cert_digest`
+recebido com o do S0 atual e assinar o par (cert, veredito) — mudança no
+AETHER, fora do escopo do `nix-jarbas`.
 
 ## Allowlist / denylist de `ai-managed.nix`
 

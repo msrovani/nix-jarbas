@@ -95,7 +95,7 @@ class StageResult:
     ok: bool
     staging_path: str
     apply_request_path: str | None
-    cert_digest: str
+    staging_digest: str
     validation: ValidationResult
     note: str
 
@@ -105,6 +105,7 @@ class ConfirmResult:
     ok: bool
     confirm_request_path: str | None
     rollback_request_path: str | None
+    staging_digest: str
     cert_digest: str
     verdict: VerdictResult
     note: str
@@ -112,6 +113,22 @@ class ConfirmResult:
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def normalize_digest(value: str | None) -> str | None:
+    """Normaliza um sha256 hex de 64 caracteres; vazio vira ``None``.
+
+    Levanta ``ValueError`` para valor malformado: o AETHER só confere o
+    formato, então a validação local é a única barreira antes da borda.
+    """
+    if value is None:
+        return None
+    digest = value.strip().lower()
+    if not digest:
+        return None
+    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        raise ValueError("cert_digest deve ser sha256 hex de 64 caracteres")
+    return digest
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -230,21 +247,39 @@ def fetch_aether_verdict(
     *,
     base_url: str,
     hitl_token: str,
-    cert_digest: str,
+    cert_digest: str | None,
     authority: int = 255,
     effect: str = "irreversible",
     kind: str = "action",
     violations: int = 0,
+    artifact_digest: str | None = None,
+    require_echo: bool = True,
     timeout_s: float = 5.0,
     opener: Callable[..., Any] | None = None,
 ) -> VerdictResult:
-    payload = {
+    """Pede o veredito e confere o que a borda devolveu.
+
+    O AETHER (f1cc5cf, ``verdict_route``) **não** compara o ``cert_digest``
+    recebido com o certificado do S0: ele só valida o formato (64 hex) e usa a
+    presença como ``has_certificate``. Então a amarração é feita aqui: o valor
+    enviado tem de ser o ``cert_digest`` do ``S0Snapshot`` publicado pelo
+    próprio AETHER, e exigimos (a) o eco do mesmo digest na resposta e (b) uma
+    postura medida (``posture`` não nula) — sem S0 a borda devolve
+    ``Abstain/posture=null`` e o confirm não sai.
+    """
+    payload: dict[str, Any] = {
         "kind": kind,
         "authority": int(authority),
         "effect": effect,
-        "cert_digest": cert_digest,
         "violations": int(violations),
     }
+    if cert_digest:
+        payload["cert_digest"] = cert_digest
+    if artifact_digest:
+        # Extensão de auditoria: o parser atual do AETHER ignora chaves
+        # desconhecidas, então o campo viaja sem influenciar o veredito — o
+        # vínculo do conteúdo continua no ``verdict_digest`` do confirm.
+        payload["artifact_digest"] = artifact_digest
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         _verdict_url(base_url),
@@ -277,12 +312,34 @@ def fetch_aether_verdict(
     effect_allowed = raw.get("effect_allowed")
     if effect_allowed is not None:
         effect_allowed = bool(effect_allowed)
+    http_status = int(status) if status is not None else None
 
-    if int(status) == 200 and verdict == "Act" and effect_allowed is True:
+    if require_echo and cert_digest:
+        echoed = raw.get("cert_digest")
+        if not isinstance(echoed, str) or echoed.lower() != cert_digest.lower():
+            return VerdictResult(
+                False,
+                http_status,
+                verdict,
+                effect_allowed,
+                raw,
+                f"cert_digest não ecoado pelo AETHER (enviado={cert_digest} eco={echoed!r})",
+            )
+        if raw.get("posture") is None:
+            return VerdictResult(
+                False,
+                http_status,
+                verdict,
+                effect_allowed,
+                raw,
+                "AETHER sem postura medida (posture=null): veredito não amarra ao S0",
+            )
+
+    if http_status == 200 and verdict == "Act" and effect_allowed is True:
         return VerdictResult(True, 200, verdict, effect_allowed, raw, "ok")
     return VerdictResult(
         False,
-        int(status) if status is not None else None,
+        http_status,
         verdict,
         effect_allowed,
         raw,
@@ -321,12 +378,17 @@ class NixRingGate:
         return self.data_dir / "nix-rollback.request"
 
     def propose_and_stage(self, nix_text: str, *, arm_ring: bool | None = None) -> StageResult:
-        """Valida e grava staging + nix-apply.request (Fase 1)."""
+        """Valida e grava staging + nix-apply.request (Fase 1).
+
+        O digest devolvido é o do **staging** (``staging_digest``), não um
+        certificado: é o vínculo do conteúdo que o helper Nix confere como
+        ``verdict_digest``.
+        """
         validation = validate_nix_text(nix_text, parse_cmd=self.parse_cmd)
         staged_bytes = nix_text.encode("utf-8")
-        cert_digest = sha256_hex(staged_bytes)
+        staging_digest = sha256_hex(staged_bytes)
         if not validation.ok:
-            return StageResult(False, str(self.staging_path), None, cert_digest, validation, "validation failed")
+            return StageResult(False, str(self.staging_path), None, staging_digest, validation, "validation failed")
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write(self.staging_path, nix_text)
@@ -337,7 +399,7 @@ class NixRingGate:
                 True,
                 str(self.staging_path),
                 None,
-                cert_digest,
+                staging_digest,
                 validation,
                 "staging written; ring disarmed (NOSD_NIX_RING!=1) — nix-apply.request not written",
             )
@@ -345,35 +407,69 @@ class NixRingGate:
         ts = _now()
         body = f"staging={self.staging_path}\ntarget={self.managed_path}\nts={ts}\n"
         _atomic_write(self.apply_request_path, body)
-        return StageResult(True, str(self.staging_path), str(self.apply_request_path), cert_digest, validation, "staging written; nix-apply.request armed for phase 1")
+        return StageResult(True, str(self.staging_path), str(self.apply_request_path), staging_digest, validation, "staging written; nix-apply.request armed for phase 1")
 
     def confirm_switch(
         self,
         staged_path: str | Path | None = None,
         hitl_token: str = "",
         *,
+        cert_digest: str | None = None,
         emit_rollback_on_deny: bool = False,
         aether_url: str | None = None,
     ) -> ConfirmResult:
-        """Pede veredito AETHER e só então grava nix-confirm.request (Fase 2)."""
+        """Pede veredito AETHER e só então grava nix-confirm.request (Fase 2).
+
+        ``cert_digest`` é o **certificado do S0 publicado pelo AETHER**
+        (``S0Snapshot.cert_digest``, hex 64) — nunca o digest do staging. O
+        AETHER atual só confere o formato desse campo; a amarração real é
+        exigir o eco do mesmo digest e uma postura medida na resposta. Sem
+        ``cert_digest`` a evidência vai ausente (AETHER responde
+        ``Abstain/no_evidence``) e o confirm não é escrito.
+        """
         staged = Path(staged_path) if staged_path is not None else self.staging_path
         if not staged.is_file():
             vr = VerdictResult(False, None, None, None, None, "staged file missing")
-            return ConfirmResult(False, None, None, "", vr, "staging missing")
+            return ConfirmResult(False, None, None, "", "", vr, "staging missing")
 
         staged_bytes = staged.read_bytes()
-        cert_digest = sha256_hex(staged_bytes)
+        staging_digest = sha256_hex(staged_bytes)
+        try:
+            cert = normalize_digest(cert_digest)
+        except ValueError as exc:
+            vr = VerdictResult(False, None, None, None, None, str(exc))
+            return ConfirmResult(False, None, None, staging_digest, "", vr, "cert_digest inválido; nada enviado")
+        cert_text = cert or ""
         base_url = aether_url or self.aether_url
 
         if not hitl_token:
             vr = VerdictResult(False, None, None, None, None, "missing hitl_token")
-            rb = self._maybe_rollback(emit_rollback_on_deny, cert_digest, "missing_hitl")
-            return ConfirmResult(False, None, rb, cert_digest, vr, "hitl token required")
+            rb = self._maybe_rollback(emit_rollback_on_deny, staging_digest, cert_text, "missing_hitl")
+            return ConfirmResult(False, None, rb, staging_digest, cert_text, vr, "hitl token required")
+
+        if cert is None:
+            # Sem o certificado do S0 a evidência seria o digest do próprio
+            # staging — que o AETHER só confere no formato. Fail-closed.
+            vr = VerdictResult(
+                False,
+                None,
+                None,
+                None,
+                None,
+                "missing certificate: cert_digest do S0 obrigatório",
+            )
+            rb = self._maybe_rollback(
+                emit_rollback_on_deny, staging_digest, "", "missing_certificate"
+            )
+            return ConfirmResult(
+                False, None, rb, staging_digest, "", vr, "certificado do S0 ausente; nada enviado"
+            )
 
         vr = fetch_aether_verdict(
             base_url=base_url,
             hitl_token=hitl_token,
-            cert_digest=cert_digest,
+            cert_digest=cert,
+            artifact_digest=staging_digest,
             authority=255,
             effect="irreversible",
             kind="action",
@@ -382,30 +478,50 @@ class NixRingGate:
             opener=self.opener,
         )
         if not vr.ok:
-            rb = self._maybe_rollback(emit_rollback_on_deny, cert_digest, vr.reason)
-            return ConfirmResult(False, None, rb, cert_digest, vr, "verdict denied; nix-confirm.request not written")
+            rb = self._maybe_rollback(emit_rollback_on_deny, staging_digest, cert_text, vr.reason)
+            return ConfirmResult(False, None, rb, staging_digest, cert_text, vr, "verdict denied; nix-confirm.request not written")
 
-        ts = _now()
-        body = (
-            f"ts={ts}\n"
-            f"verdict_digest={cert_digest}\n"
-            f"verdict=Act\n"
-            f"effect_allowed=true\n"
-            f"authority=255\n"
+        lines = [f"ts={_now()}"]
+        if cert:
+            lines.append(f"cert_digest={cert}")
+        lines.extend(
+            [
+                f"staging_digest={staging_digest}",
+                f"verdict_digest={staging_digest}",
+                "verdict=Act",
+                "effect_allowed=true",
+                "authority=255",
+            ]
         )
-        _atomic_write(self.confirm_request_path, body)
-        return ConfirmResult(True, str(self.confirm_request_path), None, cert_digest, vr, "nix-confirm.request written")
+        _atomic_write(self.confirm_request_path, "\n".join(lines) + "\n")
+        return ConfirmResult(True, str(self.confirm_request_path), None, staging_digest, cert_text, vr, "nix-confirm.request written")
 
-    def request_rollback(self, reason: str = "manual", *, cert_digest: str = "") -> str:
+    def request_rollback(
+        self,
+        reason: str = "manual",
+        *,
+        cert_digest: str = "",
+        staging_digest: str = "",
+    ) -> str:
         """Grava ``nix-rollback.request`` (única porta de rollback do anel)."""
-        body = f"ts={_now()}\nreason={reason}\ncert_digest={cert_digest}\n"
-        _atomic_write(self.rollback_request_path, body)
+        lines = [f"ts={_now()}", f"reason={reason}", f"cert_digest={cert_digest}"]
+        if staging_digest:
+            lines.append(f"staging_digest={staging_digest}")
+        _atomic_write(self.rollback_request_path, "\n".join(lines) + "\n")
         return str(self.rollback_request_path)
 
-    def _maybe_rollback(self, emit: bool, cert_digest: str, reason: str) -> str | None:
+    def _maybe_rollback(
+        self,
+        emit: bool,
+        staging_digest: str,
+        cert_digest: str,
+        reason: str,
+    ) -> str | None:
         if not emit:
             return None
-        return self.request_rollback(reason, cert_digest=cert_digest)
+        return self.request_rollback(
+            reason, cert_digest=cert_digest, staging_digest=staging_digest
+        )
 
     def confirm_request_expired(self, *, now: int | None = None) -> bool:
         path = self.confirm_request_path
@@ -457,6 +573,11 @@ def build_parser():
         sp.add_argument("file")
         if name == "confirm":
             sp.add_argument("--hitl", default=os.environ.get("AETHER_HITL_TOKEN", ""))
+            sp.add_argument(
+                "--cert-digest",
+                default="",
+                help="cert_digest do S0 publicado pelo AETHER (hex 64); sem ele não há evidência",
+            )
             sp.add_argument("--rollback-on-deny", action="store_true")
     rb = sub.add_parser("rollback", parents=[common])
     rb.add_argument("--reason", default="manual")
@@ -520,7 +641,7 @@ def _cmd_apply(args):
             "ok": r.ok,
             "staging_path": r.staging_path,
             "apply_request_path": r.apply_request_path,
-            "cert_digest": r.cert_digest,
+            "staging_digest": r.staging_digest,
             "note": r.note,
             "errors": list(r.validation.errors),
             "syntax_checked": r.validation.syntax_checked,
@@ -530,14 +651,20 @@ def _cmd_apply(args):
 
 
 def _cmd_confirm(args):
-    r = _gate(args).confirm_switch(args.file, args.hitl, emit_rollback_on_deny=args.rollback_on_deny)
+    r = _gate(args).confirm_switch(
+        args.file,
+        args.hitl,
+        cert_digest=args.cert_digest or None,
+        emit_rollback_on_deny=args.rollback_on_deny,
+    )
     v = r.verdict
     return (
         {
             "ok": r.ok,
             "confirm_request_path": r.confirm_request_path,
             "rollback_request_path": r.rollback_request_path,
-            "cert_digest": r.cert_digest,
+            "staging_digest": r.staging_digest,
+            "cert_digest": r.cert_digest or None,
             "http_status": v.http_status,
             "verdict": v.verdict,
             "effect_allowed": v.effect_allowed,
@@ -612,6 +739,7 @@ __all__ = [
     "cli",
     "fetch_aether_verdict",
     "nix_ring_armed",
+    "normalize_digest",
     "require_hitl_confirm",
     "sha256_hex",
     "two_phase_enabled",

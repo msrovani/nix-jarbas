@@ -48,10 +48,20 @@ class _Resp:
         return False
 
 
+S0_CERT = bytes(range(1, 33))
+S0_CERT_HEX = S0_CERT.hex()
+
+
 def _opener(status: int, body: dict | None):
     def _open(req, timeout=0):
         _open.last_headers = {k.lower(): v for k, v in req.header_items()}
         _open.last_body = json.loads(req.data.decode("utf-8"))
+        # Como o AETHER real: ecoa o cert_digest recebido e, havendo S0, a
+        # postura medida.
+        presented = dict(body or {})
+        if _open.last_body.get("cert_digest"):
+            presented.setdefault("cert_digest", _open.last_body["cert_digest"])
+            presented.setdefault("posture", "Normal")
         if 400 <= status:
             raise urllib.error.HTTPError(
                 req.full_url,
@@ -60,7 +70,7 @@ def _opener(status: int, body: dict | None):
                 hdrs=None,
                 fp=io.BytesIO(json.dumps(body or {}).encode("utf-8")),
             )
-        return _Resp(status, body)
+        return _Resp(status, presented)
 
     _open.last_headers = {}
     _open.last_body = {}
@@ -114,7 +124,12 @@ class RuntimeBridgeTests(unittest.TestCase):
             cards_path=self.cards_path,
         )
 
-    def publish(self, flow_regime: int = 0, identity: float = 1.0) -> None:
+    def publish(
+        self,
+        flow_regime: int = 0,
+        identity: float = 1.0,
+        cert_digest: bytes = S0_CERT,
+    ) -> None:
         snap = S0Snapshot(
             tick=7,
             r_order=0.9,
@@ -122,6 +137,7 @@ class RuntimeBridgeTests(unittest.TestCase):
             self_field_err=0.0,
             contradictions=0,
             flow_regime=flow_regime,
+            cert_digest=cert_digest,
         )
         self.s0_path.write_bytes(snap.encode())
         self.state_path.write_bytes(
@@ -209,12 +225,14 @@ class RuntimeBridgeTests(unittest.TestCase):
 
     def test_propose_cria_card_pendente_com_digest_e_ttl(self) -> None:
         b = self.bridge()
+        self.publish()  # S0 assinado: o card guarda o cert_digest do quadro
         nix = self.nix()
         out = b.propose_nix_patch(nix, "trocar modelo base", arm_ring=True)
         self.assertTrue(out["ok"], out)
         card = out["card"]
         self.assertEqual(card["status"], CARD_PENDING)
-        self.assertEqual(card["cert_digest"], sha256_hex(nix.encode("utf-8")))
+        self.assertEqual(card["staging_digest"], sha256_hex(nix.encode("utf-8")))
+        self.assertEqual(card["cert_digest"], S0_CERT_HEX)
         self.assertEqual(card["ttl_remaining_s"], CONFIRM_TTL_S)
         self.assertEqual(card["reason"], "trocar modelo base")
         self.assertTrue(Path(card["staged_path"]).is_file())
@@ -243,6 +261,7 @@ class RuntimeBridgeTests(unittest.TestCase):
     def test_approve_sem_token_nao_escreve_confirm(self) -> None:
         op = _opener(200, {"verdict": "Act", "effect_allowed": True})
         b = self.bridge(opener=op)
+        self.publish()
         card_id = b.propose_nix_patch(self.nix(), "sem token", arm_ring=True)["card"]["card_id"]
         out = b.approve_hitl_card(card_id, "")
         self.assertFalse(out["ok"])
@@ -257,6 +276,7 @@ class RuntimeBridgeTests(unittest.TestCase):
             {"verdict": "Propose", "effect_allowed": False, "reason": "needs_hitl"},
         )
         b = self.bridge(opener=op)
+        self.publish()
         card_id = b.propose_nix_patch(self.nix(), "token errado", arm_ring=True)["card"]["card_id"]
         out = b.approve_hitl_card(card_id, "token-errado")
         self.assertFalse(out["ok"])
@@ -272,15 +292,38 @@ class RuntimeBridgeTests(unittest.TestCase):
     def test_approve_200_act_grava_confirm(self) -> None:
         op = _opener(200, {"verdict": "Act", "effect_allowed": True})
         b = self.bridge(opener=op)
+        self.publish()
         nix = self.nix()
         card_id = b.propose_nix_patch(nix, "aprovado", arm_ring=True)["card"]["card_id"]
         out = b.approve_hitl_card(card_id, "dev-hitl-255")
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["http_status"], 200)
         self.assertEqual(b.get_card(card_id)["status"], CARD_CONFIRMED)
+        staging = sha256_hex(nix.encode("utf-8"))
         confirm = (self.data_dir / "nix-confirm.request").read_text(encoding="utf-8")
-        self.assertIn(f"verdict_digest={sha256_hex(nix.encode('utf-8'))}", confirm)
+        self.assertIn(f"verdict_digest={staging}", confirm)
+        self.assertIn(f"staging_digest={staging}", confirm)
+        self.assertIn(f"cert_digest={S0_CERT_HEX}", confirm)
         self.assertIn("effect_allowed=true", confirm)
+        # A evidência enviada é o certificado do S0, não o digest do staging.
+        self.assertEqual(op.last_body["cert_digest"], S0_CERT_HEX)
+        self.assertEqual(op.last_body["artifact_digest"], staging)
+        self.assertEqual(out["cert_digest"], S0_CERT_HEX)
+        self.assertEqual(out["staging_digest"], staging)
+
+    def test_approve_sem_certificado_do_s0_recusa_antes_da_rede(self) -> None:
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True})
+        b = self.bridge(opener=op)
+        self.publish(cert_digest=b"\x00" * 32)  # S0 sem certificado
+        card_id = b.propose_nix_patch(self.nix(), "sem S0", arm_ring=True)["card"]["card_id"]
+        out = b.approve_hitl_card(card_id, "dev-hitl-255")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"], "no_s0_certificate")
+        self.assertEqual(op.last_body, {})  # nada foi enviado ao AETHER
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+        card = b.get_card(card_id)
+        self.assertEqual(card["status"], CARD_PENDING)
+        self.assertEqual(card["attempts"][-1]["reason"], "s0 certificate unavailable (fail-closed)")
 
     def test_ttl_vencido_bloqueia_approve(self) -> None:
         op = _opener(200, {"verdict": "Act", "effect_allowed": True})

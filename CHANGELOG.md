@@ -2,6 +2,39 @@
 
 Organismo completo: NixOS (corpo) + OpenJarvis (córtex) + neural-sgdb (hipocampo) + AETHER (cerebelo).
 
+## Fase 2 amarrada ao certificado do S0 (2026-11-30)
+
+Auditoria do `POST /v1/aether/verdict` em `f1cc5cf` (`src/api/mod.rs:2321`,
+`src/core/verdict.rs:219`): o AETHER **não** compara o `cert_digest` recebido
+com o certificado do S0. Ele só valida o formato (64 hex) e usa a presença como
+`has_certificate`; um digest inventado satisfazia a condição. O que a borda
+verifica de verdade é o segredo `x-aether-hitl` em `authority >= 255`, a
+postura derivada do **seu** S0 e a invariante `Act ∧ effect_allowed`.
+
+O gate mandava `sha256(staging)` no campo `cert_digest` — evidência que não
+dizia nada sobre o estado do host. Agora:
+
+| Antes | Depois |
+|---|---|
+| `cert_digest = sha256(staging)` no veredito | `cert_digest = S0Snapshot.cert_digest` (o digest que o AETHER publica em `aether_s0.bin`) |
+| conteúdo sem nome próprio | `staging_digest` no gate/card e `artifact_digest` no corpo JSON (auditoria; a borda atual ignora chaves desconhecidas) |
+| `nix-confirm.request` só com `verdict_digest` | `verdict_digest` (contrato do helper) + `staging_digest` + `cert_digest` |
+| rollback só com `cert_digest` | `cert_digest` (S0) + `staging_digest` (conteúdo) |
+
+- Fail-closed novo: sem certificado no S0 (ausente ou digest zerado), ou com
+  valor que não seja sha256 hex, o gate recusa **antes da rede**; a resposta só
+  vale com eco exato do `cert_digest` e `posture` não nula (S0 ausente ⇒
+  `Abstain/posture=null`).
+- API: `confirm_switch(..., cert_digest=...)`; CLI do gate ganhou
+  `--cert-digest`; `StageResult.cert_digest` → `staging_digest`.
+- Testes: 4 novos (cert ausente/malformado sem rede, eco divergente, `Act` sem
+  postura) + o caminho feliz agora verifica `cert_digest` e `artifact_digest` no
+  corpo enviado. Suíte: **70 testes OK**.
+- Limite honesto: a amarração é de consistência (o cliente usa o digest que o
+  servidor publicou), não criptográfica — o S0 tem CRC32, não assinatura. Fechar
+  no servidor exigiria o AETHER comparar `cert_digest` com o S0 atual e assinar
+  o par (cert, veredito); isso é mudança no AETHER, fora do escopo.
+
 ## Ponte viva — postura + retenção DeepFocus + HITL NX.1 (2026-11-29)
 
 `python/jarbas_system0/runtime_bridge.py` (`JarbasRuntimeBridge`) une
