@@ -153,7 +153,14 @@
     {
       # W2-12: pacote OpenJarvis na store (usado pelo live USB e disponível
       # para `nix build .#openjarvis`).
-      packages.${system}.openjarvis = openjarvisStorePackage;
+      packages.${system} = {
+        openjarvis = openjarvisStorePackage;
+
+        # Ensaio de boot em VM (item 7 do plano): unit systemd real, retomada
+        # em HW idêntico e Wi-Fi salvo/restaurado. Fora de `checks` porque
+        # precisa de /dev/kvm e roda em minutos: `nix build .#firstboot-vm-test`.
+        firstboot-vm-test = pkgs.testers.runNixOSTest ./tests/firstboot-vm.nix;
+      };
 
       # ── Fase 0: devshell de bancada (WSL2, CPU-only) ──────────────
       # Aceite: `nix develop` entra no shell com uv/rust/node;

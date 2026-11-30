@@ -126,19 +126,46 @@ jarbas-firstboot --print-decision       # só a decisão + assinatura
 jarbas-wifi status|scan|connect <SSID>
 ```
 
+Build da ISO do live (a fonte do OpenJarvis não está no git deste repo):
+
+```bash
+scripts/build-live-iso.sh     # passa --override-input openjarvis-src
+                              # e atualiza scripts/jarvis-live.iso-link
+```
+
 Para forçar uma reconfiguração de hardware: apagar
 `<persist>/jarbas/markers/f7-profile.done` (o perfil é recalculado no próximo
 boot). Para forçar o fluxo completo de primeira inicialização: apagar
 `<persist>/jarbas/markers/provisioned.ok` — dados do usuário permanecem.
 
-## 9. Limites conhecidos (honestos)
+## 9. Ensaio em VM
+
+`nix build .#firstboot-vm-test` (NixOS test, precisa de `/dev/kvm`) sobe uma
+VM com o módulo real e verifica, na unit de verdade:
+
+1. primeiro boot → `FIRST_BOOT`, `provisioned.ok`, assinatura de HW, persona
+   semeada em `<persist>/jarbas/var-lib` e visível no bind-mount;
+2. segundo boot em HW idêntico → `RESUME_SAME_HW`, com a edição do usuário no
+   `config.toml` preservada;
+3. conexão do NetworkManager salva em `<persist>/jarbas/networkmanager`
+   (`0600`) e restaurada no boot seguinte;
+4. sem persist gravável → `DEGRADED_NO_PERSIST` sem quebrar o boot;
+5. segundo nó em modo `installed`: o mesmo fluxo com persist default
+   `/var/lib/jarbas-persist`, `FIRST_BOOT` e depois `RESUME_SAME_HW`.
+
+## 10. Limites conhecidos (honestos)
 
 - `nixos-rebuild switch` dentro do live continua sendo o elo frágil: a raiz é
-  squashfs read-only e o `f7-profile` já trata a falha como degradação para
-  CPU, mas a troca de perfil GPU só é efetiva em bancada com store persistente.
-- Modelos do Ollama **não** são persistidos por padrão (ocupam muitos GiB);
-  o `model-fit` rebaixa/puxa o modelo a cada boot novo.
+  squashfs read-only. O `f7-profile` não aborta mais o boot nesse caso — ele
+  registra `failed` em `<persist>/jarbas/nixos/rebuild-status`, segue em cpu
+  (default do ISO) e deixa o `model-fit`/chat funcionando. A troca efetiva de
+  pacote GPU só acontece em bancada com store persistente.
+- Modelos do Ollama **não** são persistidos: o módulo do nixpkgs usa
+  `DynamicUser` + `StateDirectory`, cujo uid muda a cada boot com `/var/lib`
+  efêmero, então bind-mount do cache no USB deixaria blobs órfãos. O
+  `jarvis-pull-model` passou a checar o catálogo local antes de puxar, e o
+  `model-fit` continua escolhendo o modelo por hardware a cada boot.
 - A partição `JARBAS_PERSIST` precisa ser criada/rotulada fora do instalador;
   não há passo automático de particionamento do pendrive.
-- Boot em VM/QEMU com pendrive simulado, ISO real e o fluxo `installed` em
-  metal/VM não foram executados nesta rodada.
+- ISO real e o fluxo `installed` em metal **não** foram executados; o fluxo
+  `installed` foi validado apenas por avaliação Nix (layout + units).

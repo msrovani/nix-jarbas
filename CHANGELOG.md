@@ -441,6 +441,31 @@ OpenJarvis backend :8000 ◄──────── neural-sgdb MCP :stdio
 7. ~~Configurar `origin` do JARBAS~~ — **feito 2026-11-29**: `github.com/msrovani/nix-jarbas`, `master` com tracking, push normal (sem force/amend)
 8. Banner `node22` em `flake.nix:68` (devshell usa `nodejs_24`; arquivo fora do escopo desta rodada)
 
+## Boot — ensaio em VM e mitigações (2026-11-30)
+
+- **Ensaio de boot em VM** (`nix build .#firstboot-vm-test`, NixOS test com
+  `/dev/kvm`): sobe o módulo real e valida, na unit de verdade, `FIRST_BOOT`
+  (markers + assinatura + persona semeada), `RESUME_SAME_HW` preservando
+  edição do usuário, salvar/restaurar conexão do NetworkManager com `0600` e
+  `DEGRADED_NO_PERSIST` sem persist gravável. Fica fora de `checks` por
+  exigir KVM.
+- `jarbas-firstboot.service` passou a ordenar-se antes de
+  `NetworkManager.service` (Wi-Fi restaurado precisa existir antes do NM) e
+  antes de `ollama.service` (bind-mount do `OPENJARVIS_HOME`).
+- `f7-profile`: falha do `nixos-rebuild switch` no live (raiz squashfs) não
+  aborta mais o boot — registra `failed` em `<persist>/jarbas/nixos/rebuild-status`,
+  segue em cpu (default do ISO) e deixa `model-fit`/chat funcionando.
+- `jarvis-pull-model` consulta o catálogo local antes de puxar o modelo
+  (modelos continuam não persistidos — decisão de tamanho).
+- **ISO com fonte explícita**: `scripts/build-live-iso.sh` constrói
+  `jarvis-live` com `--override-input openjarvis-src`, porque o input
+  `path:./OpenJarvis` não resolve numa árvore `git+file:` (o repo externo é
+  ignorado pelo git daqui) e o build morria em "do not know how to unpack".
+  O script também atualiza `scripts/jarvis-live.iso-link`.
+- O ensaio em VM ganhou um segundo nó em modo `installed` (persist default
+  `/var/lib/jarbas-persist`): valida que o disco instalado reaproveita o mesmo
+  fluxo, com `FIRST_BOOT` virando `RESUME_SAME_HW`.
+
 ## Ondas 1–3 (verificabilidade, segurança e documentação)
 
 O resumo do que foi implementado e do que ficou pendente está em
