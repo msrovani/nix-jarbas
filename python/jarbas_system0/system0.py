@@ -416,10 +416,17 @@ class System0Reader:
         s0_path: str | Path | None = None,
         state_path: str | Path | None = None,
     ) -> None:
-        self.s0_path = Path(s0_path) if s0_path is not None else default_s0_path()
-        self.state_path = (
-            Path(state_path) if state_path is not None else default_state_path()
-        )
+        # Aceita o diretório compartilhado (``--s0 <dir>``) ou o arquivo: o
+        # AETHER publica ``aether_s0.bin``/``aether_state.bin`` num diretório,
+        # e passar o diretório antes virava ``error='io'`` (IsADirectory).
+        s0 = Path(s0_path) if s0_path is not None else default_s0_path()
+        if s0.is_dir():
+            s0 = s0 / "aether_s0.bin"
+        self.s0_path = s0
+        state = Path(state_path) if state_path is not None else default_state_path()
+        if state.is_dir():
+            state = state / "aether_state.bin"
+        self.state_path = state
         self._last_s0: S0Snapshot | None = None
         self._older_streak = 0
 

@@ -302,6 +302,18 @@ def test_caminhos_respeitam_ambiente() -> None:
                 os.environ[key] = value
 
 
+def test_diretorio_do_s0_resolve_para_o_frame() -> None:
+    dir_ = _dir()
+    s0_path, _state_path = _write(dir_, _s0(), _state())
+    # `--s0 <dir>` (a forma documentada) antes abria o diretório como arquivo
+    # e o leitor devolvia error='io' — o gate então recusava por falta de
+    # certificado, como se o AETHER estivesse mudo.
+    view = read_system0(dir_, dir_)
+    assert view.error is None
+    assert view.admission == "allow"
+    assert view.source == str(s0_path)
+
+
 def test_read_system0_avulso_aceita_fixture() -> None:
     dir_ = _dir()
     s0_path, state_path = _write(dir_, _s0(), _state())

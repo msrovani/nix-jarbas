@@ -117,6 +117,13 @@ Opções compartilhadas dos subcomandos: `--data-dir`, `--managed`, `--cards`,
 Nenhum `nixos-rebuild` rodou neste smoke: os request files foram escritos num
 diretório temporário, sem o watcher `systemd.path` do host.
 
+Reexecutado em 2026-11-30 contra `48eb123` com o anel armado
+(`NOSD_NIX_RING=1 NOSD_NIX_TWO_PHASE=1`) e proposta JSON (D1=A): staging saiu
+como template Nix renderizado, `nix-confirm.request` com `receipt_mac` +
+`receipt_canonical` (7 campos) e HMAC conferido por recomputo independente;
+card `confirmed` com `verdict_tick`. O ensaio encontrou e corrigiu três
+defeitos de caminho/CLI — ver o CHANGELOG (“Achados do smoke ao vivo”).
+
 ## Limites honestos
 
 - A prova é do contrato e do fluxo, não do metal: `build-vm`/`test`/`switch`

@@ -56,11 +56,37 @@ Implementação do plano aprovado. Mudanças semânticas (não é refactor cosm�
   `EnvironmentFile`, com hardening extra de systemd.
 - **Inventário do laboratório:** `scripts/LAB-INVENTORY.md` classifica os 133
   scripts históricos (fases 0–8) e separa o que é operacional.
+### Achados do smoke ao vivo (mesma rodada)
+
+O ensaio real `nix-propose` → `nix-approve` contra o `aether` `48eb123`
+(`governor --headless --no-lan` publicando `aether_s0.bin`, `aether-api` em
+`127.0.0.1:18183`, `AETHER_HITL_TOKEN`) revelou três defeitos que os testes com
+`tmp_path` não pegavam:
+
+- **`--s0 <diretório>` não funcionava:** o leitor abria o diretório como
+  arquivo (`error='io'`), o card nascia sem `cert_digest` e o approve recusava
+  com `no_s0_certificate` — indistinguível de “AETHER mudo”. Agora diretório
+  resolve para `aether_s0.bin`/`aether_state.bin` (regressão em
+  `test_system0.py`).
+- **`status`/`watch` sem `--managed` estouravam `TypeError` cru**
+  (`Path(None)`). O CLI usa `--managed` → `NOSD_AI_MANAGED_PATH` →
+  `/etc/nixos/ai-managed.nix`, e falha de configuração responde com mensagem +
+  exit 2.
+- **O card HITL mostrava o texto colado, não o staging:** com proposta JSON o
+  humano veria o JSON cru e aprovaria o que não seria aplicado. O
+  `diff_preview` passou a ser calculado sobre o arquivo de staging renderizado.
+
+Resultado do ensaio: `HTTP 200`, `verdict=Act`, `effect_allowed=true`,
+`receipt_mac=0bf626a4…` e `receipt_canonical` de 7 campos gravados no
+`nix-confirm.request`; recomputo independente do HMAC `True`, segredo errado
+recusado, `artifact_digest` do canônico == `sha256(staging)`. O helper root
+(que roda o mesmo algoritmo via `LoadCredential`) não foi executado: exige
+systemd em NixOS.
 - **Limites honestos desta rodada:** single-writer/daemon root único (P2.1/P2.3)
   ficaram na forma mínima (lock do consumidor + escrita atômica) e a migração
   de propostas Nix livres antigas para JSON é manual. Não houve
   `nixos-rebuild`/systemd real (Windows/Git Bash): validação feita foi
-  `nix-instantiate --parse` + eval dos dois módulos na WSL. Suíte: **101
+  `nix-instantiate --parse` + eval dos dois módulos na WSL. Suíte: **102
   testes OK**.
 
 ## Recibo do veredito conferido no cliente (2026-11-30)

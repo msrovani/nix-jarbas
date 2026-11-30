@@ -363,6 +363,15 @@ class JarbasRuntimeBridge:
         except FileNotFoundError:
             previous = ""
 
+        # O humano aprova o que está no staging, não o texto colado: com
+        # proposta JSON (D1=A) o card mostraria o JSON cru em vez do Nix
+        # renderizado pelo template fixo.
+        staged_text = nix_text
+        try:
+            staged_text = Path(result.staging_path).read_text(encoding="utf-8")
+        except OSError:
+            pass
+
         now = self.clock()
         card = HitlCard(
             card_id=uuid.uuid4().hex[:12],
@@ -372,7 +381,7 @@ class JarbasRuntimeBridge:
             created_at=now,
             cert_digest=_signed_cert_digest(view) or "",
             expires_at=now + self.confirm_ttl_s,
-            diff_preview=_diff_preview(previous, nix_text),
+            diff_preview=_diff_preview(previous, staged_text),
             apply_request_path=result.apply_request_path,
             staged_stat=_stat_staged(result.staging_path),
         )

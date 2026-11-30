@@ -829,9 +829,16 @@ def _bridge_from_args(args: argparse.Namespace):
     from jarbas_system0.runtime_bridge import JarbasRuntimeBridge
     from jarbas_system0.system0 import System0Reader
 
+    # `--managed` é opcional: sem ele o gate estourava TypeError cru. Ordem:
+    # opção → NOSD_AI_MANAGED_PATH (a mesma env do helper) → caminho do host.
+    managed = (
+        args.managed
+        or os.environ.get("NOSD_AI_MANAGED_PATH")
+        or "/etc/nixos/ai-managed.nix"
+    )
     gate = NixRingGate(
         data_dir=args.data_dir,
-        managed_path=args.managed,
+        managed_path=managed,
         aether_url=args.url,
     )
     reader = System0Reader(s0_path=args.s0, state_path=args.state)
@@ -847,7 +854,12 @@ def _run_bridge_command(args: argparse.Namespace) -> int:
     """Subcomandos vivos: watch/status, nix-propose, nix-approve, nix-reject."""
     from jarbas_system0.runtime_bridge import BridgeError
 
-    bridge = _bridge_from_args(args)
+    try:
+        bridge = _bridge_from_args(args)
+    except (OSError, ValueError, TypeError) as exc:
+        # Configuração/ambiente inválido é operação, não traceback (A2.6c).
+        print(f"erro: ponte não configurada: {exc}", file=sys.stderr)
+        return 2
     command = args.cmd
 
     if command in ("status", "watch"):
