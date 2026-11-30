@@ -9,7 +9,10 @@ shim de CLI que delega para cá: nenhum deles carrega lógica própria.
 
 Porta a arquitetura two-phase do NiX-AIOS (request files + path units +
 helper root) e acopla o veredito AETHER ``POST /v1/aether/verdict``
-(commit f1cc5cf) como barreira fail-closed antes da Fase 2 (switch).
+(commits f1cc5cf → 48eb123) como barreira fail-closed antes da Fase 2
+(switch). Quando ``AETHER_HITL_TOKEN`` está no ambiente, o recibo
+``receipt_mac`` devolvido pela borda é conferido por HMAC antes de qualquer
+escrita: sem recibo válido o ``nix-confirm.request`` não sai.
 
 O daemon/agente nunca executa ``nixos-rebuild``: ele escreve arquivos de
 requisição em ``/var/lib/nosd``; o helper root (systemd path/oneshot) os
@@ -27,11 +30,14 @@ Defaults fail-closed (espelham nix-aios 2f18f2a):
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import shutil
+import string
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -43,6 +49,13 @@ CONFIRM_TTL_S = 600
 DEFAULT_AETHER_URL = "http://127.0.0.1:8100"
 DEFAULT_DATA_DIR = "/var/lib/nosd"
 DEFAULT_MANAGED = "/etc/nixos/ai-managed.nix"
+
+#: Prefixo da string canônica assinada pela borda (``aether`` 48eb123).
+RECEIPT_SCHEMA = "aether.receipt/1"
+#: Motivo devolvido quando o recibo falta ou não confere com o canônico.
+RECEIPT_MISMATCH_REASON = "invalid_or_missing_receipt_mac"
+#: Motivo devolvido quando o recibo é exigido e não há segredo para conferir.
+RECEIPT_SECRET_MISSING_REASON = "receipt_secret_unavailable"
 
 # Allowlist/denylist conservadora para ai-managed.nix. A validação de sintaxe
 # (nix-instantiate --parse) é camada adicional quando disponível.
@@ -109,6 +122,8 @@ class ConfirmResult:
     cert_digest: str
     verdict: VerdictResult
     note: str
+    receipt_mac: str | None = None
+    verdict_tick: int | None = None
 
 
 def sha256_hex(data: bytes) -> str:
@@ -131,11 +146,98 @@ def normalize_digest(value: str | None) -> str | None:
     return digest
 
 
+def receipt_canonical_string(payload: dict[str, Any]) -> str:
+    """Reproduz a string canônica assinada pelo AETHER (``48eb123``).
+
+    ``aether.receipt/1|<tick>|<posture>|<cert_digest>|<artifact_digest|none>|<verdict>|<effect_allowed>``
+
+    Usa **os campos ecoados** na resposta — é exatamente o que o servidor
+    assinou. Campo obrigatório ausente/nulo levanta ``ValueError``: nunca se
+    inventa valor para a conta bater.
+    """
+    for name in ("tick", "posture", "cert_digest", "verdict"):
+        if name not in payload:
+            raise ValueError(f"resposta do AETHER sem {name}")
+    tick = payload["tick"]
+    posture = payload["posture"]
+    cert = payload["cert_digest"]
+    verdict = payload["verdict"]
+    if tick is None or posture is None or cert is None or verdict is None:
+        raise ValueError("resposta do AETHER com tick/posture/cert_digest/verdict nulos")
+    artifact = payload.get("artifact_digest")
+    artifact_text = "none" if artifact is None else str(artifact).strip().lower()
+    effect_text = "true" if payload.get("effect_allowed") else "false"
+    return "|".join(
+        (
+            RECEIPT_SCHEMA,
+            str(int(tick)),
+            str(posture),
+            str(cert).strip().lower(),
+            artifact_text,
+            str(verdict),
+            effect_text,
+        )
+    )
+
+
+def verify_receipt_mac(payload: dict[str, Any], secret: str) -> bool:
+    """Confere o ``receipt_mac`` recomputando o HMAC do canônico.
+
+    Chave vazia nunca valida (a borda não emite HMAC de chave vazia) e a
+    comparação é em tempo constante.
+    """
+    if not secret:
+        return False
+    provided = payload.get("receipt_mac")
+    if not isinstance(provided, str) or not provided.strip():
+        return False
+    try:
+        canonical = receipt_canonical_string(payload)
+    except (TypeError, ValueError):
+        return False
+    expected = hmac.new(
+        secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, provided.strip().lower())
+
+
+def receipt_secret_from_env(
+    *, hitl_token: str = "", required: bool = False
+) -> str | None:
+    """Segredo do recibo, na ordem: ``AETHER_RECEIPT_SECRET`` → ``AETHER_HITL_TOKEN``.
+
+    O AETHER assina com o segredo HITL que já conhece, então o cliente usa o
+    token que precisa enviar em ``x-aether-hitl``. Com ``required`` e nenhum
+    segredo no ambiente, cai no ``hitl_token`` recebido do chamador; sem nada, a
+    verificação fica desligada (compatível com borda anterior ao ``48eb123``).
+    """
+    for name in ("AETHER_RECEIPT_SECRET", "AETHER_HITL_TOKEN"):
+        raw = os.environ.get(name)
+        if raw is not None and raw.strip():
+            return raw.strip()
+    if required and hitl_token and hitl_token.strip():
+        return hitl_token.strip()
+    return None
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw is None:
         return default
     return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def receipt_mac_required() -> bool:
+    """Exige ``receipt_mac`` quando o anel está armado e em two-phase (V-09).
+
+    ``NOSD_NIX_REQUIRE_RECEIPT_MAC`` sobrepõe explicitamente; o default deixa
+    de ser "desligado" justamente no caminho perigoso (``NOSD_NIX_RING=1`` +
+    ``NOSD_NIX_TWO_PHASE=1``).
+    """
+    return _env_bool(
+        "NOSD_NIX_REQUIRE_RECEIPT_MAC",
+        nix_ring_armed() and two_phase_enabled(),
+    )
 
 
 def nix_ring_armed() -> bool:
@@ -150,67 +252,323 @@ def require_hitl_confirm() -> bool:
     return _env_bool("NOSD_NIX_REQUIRE_HITL", True)
 
 
-def _atomic_write(path: Path, content: str) -> None:
+def _fsync_dir(directory: Path) -> None:
+    """``fsync`` do diretório (best-effort; não existe no Windows)."""
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Escrita atômica com tmp único + ``fsync`` + ``os.replace``.
+
+    O tmp fixo (``path.tmp``) deixava dois produtores intercalarem no mesmo
+    inode (JSON truncado) ou um renomear o tmp do outro. Aqui o nome é único,
+    o conteúdo é ``fsync``-ado antes do replace e falha de I/O vira
+    :class:`GateError` tipado, nunca traceback cru.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    # newline="\n" para hash determinístico entre Windows/Linux.
-    tmp.write_text(content, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise GateError(f"falha ao gravar {path}: {exc}") from exc
+    _fsync_dir(path.parent)
+
+
+#: Alias histórico (o gate sempre chamou ``_atomic_write``).
+_atomic_write = atomic_write_text
 
 
 def _now() -> int:
     return int(time.time())
 
 
-def _flatten_attr_paths(text: str) -> list[str]:
-    """Extração conservadora de caminhos de atributo no texto Nix.
+#: Tamanho máximo de uma proposta (nix ou JSON).
+MAX_PROPOSAL_BYTES = 256 * 1024
 
-    Não é parser Nix completo; é uma camada de defesa para o subconjunto
-    usado pelo anel. A validação sintática real fica a cargo de
-    ``nix-instantiate --parse`` quando disponível.
-    """
-    import re
+_IDENT_START = frozenset(string.ascii_letters + "_")
+_IDENT_CHARS = frozenset(string.ascii_letters + string.digits + "_'-")
+_MAX_PATH_SEGMENTS = 16
 
-    # Captura atribuições simples: foo.bar = ...;  boot.loader.grub = ...;
-    # Ignora strings grosseiramente.
+
+def _strip_comment(line: str) -> str:
+    """Remove ``#...`` fora de strings Nix (comentário não é atributo)."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in line:
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == "#":
+            break
+        if ch == '"':
+            in_string = True
+        out.append(ch)
+    return "".join(out)
+
+
+def _logical_lines(text: str) -> list[str]:
+    """Linhas sem comentário, com continuações ``foo`` + ``.bar`` unidas."""
+    merged: list[str] = []
+    for raw in text.splitlines():
+        line = _strip_comment(raw).rstrip()
+        if not line:
+            continue
+        if merged and line.lstrip().startswith("."):
+            merged[-1] = merged[-1].rstrip() + line.strip()
+        else:
+            merged.append(line)
+    return merged
+
+
+def _find_assignment(line: str) -> int | None:
+    """Índice do ``=`` de atribuição (ignora ``==``/``<=`` e ``=`` em string)."""
+    in_string = False
+    escaped = False
+    for index, ch in enumerate(line):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            continue
+        if ch != "=":
+            continue
+        before = line[index - 1] if index else ""
+        after = line[index + 1] if index + 1 < len(line) else ""
+        if before in "=!<>" or after == "=":
+            continue
+        return index
+    return None
+
+
+def _split_path(lhs: str) -> list[str] | None:
+    """Divide ``a.b."c".d`` em segmentos; ``None`` se não for caminho Nix."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in lhs:
+        if in_string:
+            if escaped:
+                escaped = False
+                buf.append(ch)
+            elif ch == "\\":
+                escaped = True
+                buf.append(ch)
+            elif ch == '"':
+                in_string = False
+            else:
+                buf.append(ch)
+            continue
+        if ch == '"':
+            if buf:
+                return None
+            in_string = True
+            continue
+        if ch == ".":
+            segments.append("".join(buf).strip())
+            buf = []
+            continue
+        if ch.isspace():
+            continue
+        buf.append(ch)
+    if in_string:
+        return None
+    segments.append("".join(buf).strip())
+    if len(segments) > _MAX_PATH_SEGMENTS:
+        return None
+    for segment in segments:
+        if not segment:
+            return None
+        if segment[0] not in _IDENT_START:
+            return None
+        if any(ch not in _IDENT_CHARS for ch in segment):
+            return None
+    return segments
+
+
+def _extract_attr_paths(text: str) -> list[str]:
+    """Caminhos de atributo do texto (linear, sem regex/backtracking)."""
     paths: list[str] = []
-    for m in re.finditer(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_'.-]*(?:\.[A-Za-z_\"/][A-Za-z0-9_'.\"/-]*)*)\s*=", text):
-        p = m.group(1).strip().strip('"')
-        if p and p not in {"{", "}", "inherit"}:
-            paths.append(p)
+    for line in _logical_lines(text):
+        index = _find_assignment(line)
+        if index is None:
+            continue
+        lhs = line[:index]
+        # Em ``{ ... }: { a.b = 1; }`` o caminho começa depois do último
+        # delimitador de escopo — não no começo da linha.
+        cut = max(lhs.rfind("{"), lhs.rfind("}"), lhs.rfind(";"))
+        if cut != -1:
+            lhs = lhs[cut + 1 :]
+        segments = _split_path(lhs.strip())
+        if segments:
+            paths.append(".".join(segments))
     return paths
 
 
+def _classify_path(path: str) -> str:
+    """``denied``, ``allowed`` ou ``unlisted`` — allowlist efetiva (não no-op)."""
+    for deny in DENY_ATTR_PREFIXES:
+        base = deny.rstrip(".")
+        if path == base or path.startswith(base + "."):
+            return "denied"
+    if path in ALLOW_ATTR_EXACT:
+        return "allowed"
+    for prefix in ALLOW_ATTR_PREFIXES:
+        if path == prefix.rstrip(".") or path.startswith(prefix):
+            return "allowed"
+    return "unlisted"
+
+
+PROPOSAL_KEYS = frozenset({"packages", "kernelModules", "firmware", "nosd"})
+
+
+def _valid_kernel_module(value: str) -> bool:
+    segments = _split_path(value)
+    return bool(segments) and len(segments) == 1
+
+
+def parse_proposal_json(text: str) -> dict[str, Any] | None:
+    """Interpreta proposta **JSON estruturada** (D1=A) ou devolve ``None``.
+
+    O anel só precisa declarar pacotes, módulos de kernel, firmware e o
+    subconjunto ``services.nosd``. Aceitar um programa Nix livre e tentar
+    provar por regex que ele não faz mais nada é impossível; um schema pequeno
+    com tipos estritos torna ``system.activationScripts`` inexprimível por
+    construção. ``None`` = o texto não é JSON (segue o caminho Nix validado).
+    """
+    stripped = text.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        raw = json.loads(stripped)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("proposta JSON deve ser um objeto")
+    unknown = sorted(set(raw) - PROPOSAL_KEYS)
+    if unknown:
+        raise ValueError(f"chaves não suportadas na proposta: {', '.join(unknown)}")
+    spec: dict[str, Any] = {"nosd": {}}
+    for key in ("packages", "kernelModules", "firmware"):
+        value = raw.get(key, [])
+        if not isinstance(value, list):
+            raise ValueError(f"{key} deve ser uma lista de string")
+        items: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"{key} contém item que não é string")
+            expr = item.strip()
+            if key == "kernelModules":
+                if not _valid_kernel_module(expr):
+                    raise ValueError(f"{key}: módulo inválido {expr!r}")
+            elif not _split_path(expr):
+                raise ValueError(f"{key}: expressão Nix inválida {expr!r}")
+            items.append(expr)
+        spec[key] = items
+    nosd = raw.get("nosd", {})
+    if not isinstance(nosd, dict):
+        raise ValueError("nosd deve ser um objeto")
+    unknown_nosd = sorted(set(nosd) - {"enable"})
+    if unknown_nosd:
+        raise ValueError(f"nosd: chaves não suportadas: {', '.join(unknown_nosd)}")
+    enable = nosd.get("enable", True)
+    if not isinstance(enable, bool):
+        # ``"false"`` (string) não é booleano: recusa, não coage.
+        raise ValueError("nosd.enable deve ser booleano")
+    spec["nosd"] = {"enable": enable}
+    return spec
+
+
+def render_proposal(spec: dict[str, Any]) -> str:
+    """Renderiza a proposta JSON com template fixo (nenhum Nix do usuário)."""
+    lines = ["{ lib, pkgs, ... }:", "{"]
+    lines.append("  environment.systemPackages = with pkgs; [")
+    lines.extend(f"    {pkg}" for pkg in spec.get("packages") or [])
+    lines.append("  ];")
+    modules = spec.get("kernelModules") or []
+    if modules:
+        lines.append("  boot.kernelModules = [")
+        lines.extend(f'    "{module}"' for module in modules)
+        lines.append("  ];")
+    firmware = spec.get("firmware") or []
+    if firmware:
+        lines.append("  hardware.firmware = [")
+        lines.extend(f"    {pkg}" for pkg in firmware)
+        lines.append("  ];")
+    if (spec.get("nosd") or {}).get("enable", True):
+        lines.append("  services.nosd.enable = true;")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def validate_nix_text(text: str, *, parse_cmd: str | None = "nix-instantiate") -> ValidationResult:
+    """Valida a superfície que o anel pode escrever.
+
+    A allowlist é **efetiva**: caminho fora dela é erro (antes era ``_ = allowed``
+    e a única barreira era uma denylist textual contornável). A extração é
+    linear — sem regex com backtracking —, ignora comentários e une linhas de
+    continuação, então o falso positivo de comentário e o falso negativo
+    multilinha deixam de existir.
+    """
     errors: list[str] = []
     t = text.strip()
     if not t:
         return ValidationResult(False, ("empty nix text",))
-    if len(t.encode("utf-8")) > 256 * 1024:
-        return ValidationResult(False, ("nix text too large (>256KiB)",))
+    if len(t.encode("utf-8")) > MAX_PROPOSAL_BYTES:
+        return ValidationResult(
+            False, (f"nix text too large (>{MAX_PROPOSAL_BYTES} bytes)",)
+        )
     if "{" not in t or "}" not in t:
         errors.append("expected nix attrset/module braces")
-    lower = t.lower()
-    if "nixos-rebuild" in lower and "switch" in lower:
+    flat = "\n".join(_logical_lines(t)).lower()
+    if "nixos-rebuild" in flat and "switch" in flat:
         errors.append("staging must not embed nixos-rebuild switch")
+    if "activationscripts" in flat:
+        errors.append("denied attribute/path present: system.activationScripts")
 
-    # denylist textual (defesa em profundidade)
-    for needle in DENY_ATTR_PREFIXES:
-        # match both `boot.loader` and `services.openssh` forms
-        n = needle.rstrip(".")
-        if n in t:
-            errors.append(f"denied attribute/path present: {n}")
-
-    # allowlist por caminho extraído (quando conseguimos extrair)
-    for path in _flatten_attr_paths(t):
-        denied = any(path == d.rstrip(".") or path.startswith(d) for d in DENY_ATTR_PREFIXES)
-        if denied:
+    paths = _extract_attr_paths(t)
+    if not paths:
+        errors.append("no attribute path found in proposal")
+    for path in paths:
+        verdict = _classify_path(path)
+        if verdict == "denied":
             errors.append(f"denied path: {path}")
-            continue
-        allowed = path in ALLOW_ATTR_EXACT or any(path.startswith(p) for p in ALLOW_ATTR_PREFIXES)
-        # Se não conseguiu classificar, não bloqueia só por isso: parse + denylist
-        # já cobrem o caso comum; o helper root também valida.
-        _ = allowed
+        elif verdict == "unlisted":
+            errors.append(f"attribute not allowlisted: {path}")
 
     syntax_checked = False
     syntax_ok: bool | None = None
@@ -230,13 +588,20 @@ def validate_nix_text(text: str, *, parse_cmd: str | None = "nix-instantiate") -
                 syntax_ok = proc.returncode == 0
                 if not syntax_ok:
                     err = (proc.stderr or proc.stdout or "").strip().splitlines()
-                    errors.append(f"nix-instantiate --parse failed: {(err[0] if err else 'unknown')}")
+                    errors.append(
+                        f"nix-instantiate --parse failed: {(err[0] if err else 'unknown')}"
+                    )
             except Exception as exc:  # pragma: no cover - defensive
                 syntax_checked = True
                 syntax_ok = False
                 errors.append(f"nix-instantiate --parse error: {exc}")
 
-    return ValidationResult(ok=not errors, errors=tuple(dict.fromkeys(errors)), syntax_checked=syntax_checked, syntax_ok=syntax_ok)
+    return ValidationResult(
+        ok=not errors,
+        errors=tuple(dict.fromkeys(errors)),
+        syntax_checked=syntax_checked,
+        syntax_ok=syntax_ok,
+    )
 
 
 def _verdict_url(base_url: str) -> str:
@@ -254,6 +619,7 @@ def fetch_aether_verdict(
     violations: int = 0,
     artifact_digest: str | None = None,
     require_echo: bool = True,
+    receipt_secret: str | None = None,
     timeout_s: float = 5.0,
     opener: Callable[..., Any] | None = None,
 ) -> VerdictResult:
@@ -266,6 +632,12 @@ def fetch_aether_verdict(
     próprio AETHER, e exigimos (a) o eco do mesmo digest na resposta e (b) uma
     postura medida (``posture`` não nula) — sem S0 a borda devolve
     ``Abstain/posture=null`` e o confirm não sai.
+
+    Com ``receipt_secret`` (o ``AETHER_HITL_TOKEN`` da borda, ``48eb123``), um
+    ``Act`` só vale se o ``receipt_mac`` recomputado sobre os campos ecoados
+    conferir; recibo ausente ou divergente recusa o veredito. Como o canônico
+    assina ``artifact_digest`` e ``cert_digest``, o recibo também prova que a
+    borda viu o mesmo conteúdo e o mesmo certificado que enviamos.
     """
     payload: dict[str, Any] = {
         "kind": kind,
@@ -308,11 +680,19 @@ def fetch_aether_verdict(
     if not isinstance(raw, dict):
         return VerdictResult(False, int(status) if status is not None else None, None, None, None, "verdict response not a JSON object")
 
-    verdict = str(raw.get("verdict")) if raw.get("verdict") is not None else None
-    effect_allowed = raw.get("effect_allowed")
-    if effect_allowed is not None:
-        effect_allowed = bool(effect_allowed)
+    raw_verdict = raw.get("verdict")
+    verdict = raw_verdict if isinstance(raw_verdict, str) else None
     http_status = int(status) if status is not None else None
+    if raw_verdict is not None and verdict is None:
+        return VerdictResult(
+            False, http_status, None, None, raw, "verdict deve ser string"
+        )
+    effect_allowed = raw.get("effect_allowed")
+    if effect_allowed is not None and not isinstance(effect_allowed, bool):
+        # ``bool("false")`` é True: o contrato exige booleano, não coerção.
+        return VerdictResult(
+            False, http_status, verdict, None, raw, "effect_allowed deve ser booleano"
+        )
 
     if require_echo and cert_digest:
         echoed = raw.get("cert_digest")
@@ -336,6 +716,15 @@ def fetch_aether_verdict(
             )
 
     if http_status == 200 and verdict == "Act" and effect_allowed is True:
+        if receipt_secret and not verify_receipt_mac(raw, receipt_secret):
+            return VerdictResult(
+                False,
+                http_status,
+                verdict,
+                effect_allowed,
+                raw,
+                RECEIPT_MISMATCH_REASON,
+            )
         return VerdictResult(True, 200, verdict, effect_allowed, raw, "ok")
     return VerdictResult(
         False,
@@ -356,6 +745,8 @@ class NixRingGate:
     parse_cmd: str | None = "nix-instantiate"
     verdict_timeout_s: float = 5.0
     opener: Callable[..., Any] | None = None
+    #: Recusa ``Act`` sem ``receipt_mac`` verificável, mesmo com segredo implícito.
+    require_receipt_mac: bool = field(default_factory=receipt_mac_required)
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir)
@@ -384,14 +775,42 @@ class NixRingGate:
         certificado: é o vínculo do conteúdo que o helper Nix confere como
         ``verdict_digest``.
         """
-        validation = validate_nix_text(nix_text, parse_cmd=self.parse_cmd)
-        staged_bytes = nix_text.encode("utf-8")
-        staging_digest = sha256_hex(staged_bytes)
+        try:
+            spec = parse_proposal_json(nix_text)
+        except ValueError as exc:
+            validation = ValidationResult(False, (str(exc),))
+            return StageResult(
+                False,
+                str(self.staging_path),
+                None,
+                sha256_hex(nix_text.encode("utf-8")),
+                validation,
+                "validation failed",
+            )
+        # Proposta JSON é renderizada por template fixo; Nix livre só passa
+        # pela allowlist efetiva (nunca é executado nem avaliado como programa).
+        candidate = render_proposal(spec) if spec is not None else nix_text
+        validation = validate_nix_text(candidate, parse_cmd=self.parse_cmd)
         if not validation.ok:
-            return StageResult(False, str(self.staging_path), None, staging_digest, validation, "validation failed")
+            return StageResult(
+                False,
+                str(self.staging_path),
+                None,
+                sha256_hex(candidate.encode("utf-8")),
+                validation,
+                "validation failed",
+            )
 
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write(self.staging_path, nix_text)
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write(self.staging_path, candidate)
+            # Digest do arquivo (não do texto): o que o helper hasheia é o byte
+            # que está no disco, e normalização de newline não pode divergir.
+            staging_digest = sha256_hex(self.staging_path.read_bytes())
+        except GateError as exc:
+            return StageResult(
+                False, str(self.staging_path), None, "", validation, f"write failed: {exc}"
+            )
 
         armed = nix_ring_armed() if arm_ring is None else bool(arm_ring)
         if not armed:
@@ -406,7 +825,13 @@ class NixRingGate:
 
         ts = _now()
         body = f"staging={self.staging_path}\ntarget={self.managed_path}\nts={ts}\n"
-        _atomic_write(self.apply_request_path, body)
+        try:
+            _atomic_write(self.apply_request_path, body)
+        except GateError as exc:
+            return StageResult(
+                False, str(self.staging_path), None, staging_digest, validation,
+                f"write failed: {exc}",
+            )
         return StageResult(True, str(self.staging_path), str(self.apply_request_path), staging_digest, validation, "staging written; nix-apply.request armed for phase 1")
 
     def confirm_switch(
@@ -415,6 +840,7 @@ class NixRingGate:
         hitl_token: str = "",
         *,
         cert_digest: str | None = None,
+        receipt_secret: str | None = None,
         emit_rollback_on_deny: bool = False,
         aether_url: str | None = None,
     ) -> ConfirmResult:
@@ -426,6 +852,11 @@ class NixRingGate:
         exigir o eco do mesmo digest e uma postura medida na resposta. Sem
         ``cert_digest`` a evidência vai ausente (AETHER responde
         ``Abstain/no_evidence``) e o confirm não é escrito.
+
+        ``receipt_secret`` é o segredo HITL do recibo; sem argumento usa
+        ``AETHER_HITL_TOKEN`` do ambiente. Havendo segredo, o ``receipt_mac``
+        do ``Act`` é conferido por HMAC e um recibo ausente/divergente recusa
+        antes de qualquer escrita (``invalid_or_missing_receipt_mac``).
         """
         staged = Path(staged_path) if staged_path is not None else self.staging_path
         if not staged.is_file():
@@ -441,7 +872,12 @@ class NixRingGate:
             return ConfirmResult(False, None, None, staging_digest, "", vr, "cert_digest inválido; nada enviado")
         cert_text = cert or ""
         base_url = aether_url or self.aether_url
-
+        required = self.require_receipt_mac or receipt_mac_required()
+        secret = (
+            receipt_secret
+            if receipt_secret is not None
+            else receipt_secret_from_env(hitl_token=hitl_token, required=required)
+        )
         if not hitl_token:
             vr = VerdictResult(False, None, None, None, None, "missing hitl_token")
             rb = self._maybe_rollback(emit_rollback_on_deny, staging_digest, cert_text, "missing_hitl")
@@ -465,6 +901,22 @@ class NixRingGate:
                 False, None, rb, staging_digest, "", vr, "certificado do S0 ausente; nada enviado"
             )
 
+        if required and not secret:
+            # Exigir recibo e não ter segredo é insolúvel: recusa antes da rede.
+            vr = VerdictResult(False, None, None, None, None, RECEIPT_SECRET_MISSING_REASON)
+            rb = self._maybe_rollback(
+                emit_rollback_on_deny, staging_digest, cert_text, RECEIPT_SECRET_MISSING_REASON
+            )
+            return ConfirmResult(
+                False,
+                None,
+                rb,
+                staging_digest,
+                cert_text,
+                vr,
+                "recibo obrigatório sem segredo para conferir; nada enviado",
+            )
+
         vr = fetch_aether_verdict(
             base_url=base_url,
             hitl_token=hitl_token,
@@ -474,6 +926,7 @@ class NixRingGate:
             effect="irreversible",
             kind="action",
             violations=0,
+            receipt_secret=secret,
             timeout_s=self.verdict_timeout_s,
             opener=self.opener,
         )
@@ -481,6 +934,9 @@ class NixRingGate:
             rb = self._maybe_rollback(emit_rollback_on_deny, staging_digest, cert_text, vr.reason)
             return ConfirmResult(False, None, rb, staging_digest, cert_text, vr, "verdict denied; nix-confirm.request not written")
 
+        raw = vr.raw if isinstance(vr.raw, dict) else {}
+        tick = raw.get("tick")
+        mac = raw.get("receipt_mac")
         lines = [f"ts={_now()}"]
         if cert:
             lines.append(f"cert_digest={cert}")
@@ -493,8 +949,43 @@ class NixRingGate:
                 "authority=255",
             ]
         )
-        _atomic_write(self.confirm_request_path, "\n".join(lines) + "\n")
-        return ConfirmResult(True, str(self.confirm_request_path), None, staging_digest, cert_text, vr, "nix-confirm.request written")
+        # Trilha de auditoria: o quadro do S0 e o recibo que a borda emitiu.
+        if tick is not None:
+            lines.append(f"verdict_tick={int(tick)}")
+        if isinstance(mac, str) and mac:
+            lines.append(f"receipt_mac={mac}")
+            try:
+                # O helper root recomputa o HMAC sobre esta string canônica;
+                # sem ela o recibo não é verificável por quem tem privilégio.
+                lines.append(f"receipt_canonical={receipt_canonical_string(raw)}")
+            except (TypeError, ValueError):
+                pass
+        try:
+            _atomic_write(self.confirm_request_path, "\n".join(lines) + "\n")
+        except GateError as exc:
+            vr = VerdictResult(
+                False,
+                vr.http_status,
+                vr.verdict,
+                vr.effect_allowed,
+                vr.raw,
+                f"confirm write failed: {exc}",
+            )
+            return ConfirmResult(
+                False, None, None, staging_digest, cert_text, vr,
+                "nix-confirm.request write failed",
+            )
+        return ConfirmResult(
+            True,
+            str(self.confirm_request_path),
+            None,
+            staging_digest,
+            cert_text,
+            vr,
+            "nix-confirm.request written",
+            receipt_mac=str(mac) if isinstance(mac, str) and mac else None,
+            verdict_tick=int(tick) if tick is not None else None,
+        )
 
     def request_rollback(
         self,
@@ -519,9 +1010,13 @@ class NixRingGate:
     ) -> str | None:
         if not emit:
             return None
-        return self.request_rollback(
-            reason, cert_digest=cert_digest, staging_digest=staging_digest
-        )
+        try:
+            return self.request_rollback(
+                reason, cert_digest=cert_digest, staging_digest=staging_digest
+            )
+        except GateError:
+            # Falha de I/O no rollback não pode mascarar a recusa original.
+            return None
 
     def confirm_request_expired(self, *, now: int | None = None) -> bool:
         path = self.confirm_request_path
@@ -714,7 +1209,11 @@ def cli(argv: list[str] | None = None) -> int:
     except Exception:  # pragma: no cover - console sem reconfigure
         pass
     args = build_parser().parse_args(argv)
-    payload, code = _HANDLERS[args.cmd](args)
+    try:
+        payload, code = _HANDLERS[args.cmd](args)
+    except GateError as exc:
+        print(f"erro: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
     else:
@@ -731,7 +1230,11 @@ __all__ = [
     "CONFIRM_TTL_S",
     "ConfirmResult",
     "GateError",
+    "MAX_PROPOSAL_BYTES",
     "NixRingGate",
+    "RECEIPT_MISMATCH_REASON",
+    "RECEIPT_SCHEMA",
+    "RECEIPT_SECRET_MISSING_REASON",
     "StageResult",
     "ValidationResult",
     "VerdictResult",
@@ -739,9 +1242,16 @@ __all__ = [
     "cli",
     "fetch_aether_verdict",
     "nix_ring_armed",
+    "atomic_write_text",
+    "parse_proposal_json",
     "normalize_digest",
+    "receipt_canonical_string",
+    "receipt_mac_required",
+    "receipt_secret_from_env",
+    "render_proposal",
     "require_hitl_confirm",
     "sha256_hex",
     "two_phase_enabled",
     "validate_nix_text",
+    "verify_receipt_mac",
 ]

@@ -1,7 +1,7 @@
 # NX.1 two-phase — anel declarativo com gate AETHER
 
 Implementado em 2026-11-29 (commit `2378bc6`) a partir da planta do
-`NiX-AIOS` (`2f18f2a`, read-only) e do gate `AETHER` (`f1cc5cf`,
+`NiX-AIOS` (`2f18f2a`, read-only) e do gate `AETHER` (`f1cc5cf` → `48eb123`,
 `POST /v1/aether/verdict`).
 
 ## Autoridade única (consolidação de 2026-11-29)
@@ -51,33 +51,42 @@ avaliar um anel pela metade.
 
 ```
 propose_and_stage(text)
-  ├─ valida (parse Nix + denylist)
+  ├─ valida (JSON estruturado → template fixo, ou Nix livre por allowlist
+  │           efetiva: `_ = allowed` é erro; caminhos extraídos em tempo
+  │           linear, comentários e continuações multilinha normalizados)
   ├─ grava  $NOSD_DATA_DIR/staging-ai-managed.nix   (bytes = alvo do sha256)
   └─ se NOSD_NIX_RING=1 → grava nix-apply.request
         │
         ▼  systemd.path nosd-nix-apply
-  helper root: cópia p/ /etc/nixos/ai-managed.nix → build-vm → nixos-rebuild test
-        │        (bootloader e geração padrão intactos)
+  helper root: realpath -e + contenção em $DATA + recusa de symlink →
+               install root:nosd 0640 em /etc/nixos/ai-managed.nix →
+               build-vm → nixos-rebuild build   (Fase 1 SEM ativação)
+        │        (nenhum activationScript roda antes do veredito/HITL)
         ▼
 confirm_switch(staged_path, hitl_token, cert_digest=<S0Snapshot.cert_digest>)
   ├─ staging_digest = sha256(staging)     (vínculo do conteúdo, não evidência)
   ├─ cert_digest    = S0Snapshot.cert_digest lido do frame publicado pelo AETHER
   ├─ recusa local se não houver certificado ou se não for sha256 hex (64)
   ├─ POST /v1/aether/verdict + x-aether-hitl
-  │     {cert_digest, artifact_digest}; artifact_digest é só auditoria — a
-  │     borda atual ignora chaves desconhecidas
+  │     {cert_digest, artifact_digest}; a borda confere o frescor do
+  │     certificado (janela de 16 quadros) e assina o par (cert, artefato)
   └─ só se HTTP 200 + verdict=="Act" + effect_allowed==true
-     + eco do cert_digest + posture medida (não nula) → nix-confirm.request
+     + eco do cert_digest + posture medida (não nula)
+     + receipt_mac conferido por HMAC (quando AETHER_HITL_TOKEN existe)
+     → nix-confirm.request (com verdict_tick, receipt_mac e receipt_canonical)
         │
         ▼  systemd.path nosd-nix-apply (de novo)
-  helper root: confere ts (TTL 600 s) + verdict_digest == sha256(/etc/nixos/ai-managed.nix)
+  helper root: confere ts (TTL 600 s) + verdict_digest == sha256(target)
+               + receipt_mac do confirm (quando exigido): HMAC com o segredo
+                 de LoadCredential e artifact_digest do canônico == sha256(target)
                → nixos-rebuild switch
 ```
 
 ## Formato dos request files
 
 Todos em `$NOSD_DATA_DIR` (default `/var/lib/nosd`), LF, escrita atômica
-(`tmp` + `os.replace`).
+(`mkstemp` no mesmo diretório + `fsync` + `os.replace`, via
+`contracts.atomic_write_text`).
 
 `nix-apply.request`
 
@@ -97,7 +106,20 @@ verdict_digest=32c2b56f…           # contrato do helper (== sha256 do alvo)
 verdict=Act
 effect_allowed=true
 authority=255
+verdict_tick=78                    # quadro do S0 coberto pelo recibo (auditoria)
+receipt_mac=7f3c…                   # HMAC-SHA256 do Act emitido pela borda
+receipt_canonical=aether.receipt/1|78|Normal|aa15…|32c2…|Act|true
 ```
+
+`verdict_tick`/`receipt_mac`/`receipt_canonical` **não** são enfeite: com o
+anel armado e `twoPhase` o helper recusa o pedido sem eles
+(`receipt_mac_required()` default `true`). Ele recomputa o HMAC do canônico e
+confere o `artifact_digest` do canônico contra `sha256(target)`. O segredo vem
+de `LoadCredential` (`receiptSecretFile`), nunca do ambiente do gate. O card em
+`pending-hitl.json` guarda os mesmos campos. Segredo do lado do gate:
+`AETHER_RECEIPT_SECRET` → `AETHER_HITL_TOKEN` → (quando
+`NOSD_NIX_REQUIRE_RECEIPT_MAC=1` ou `require_receipt_mac` do gate) o próprio
+token HITL do pedido.
 
 `nix-rollback.request`
 
@@ -127,48 +149,71 @@ a ausência de qualquer campo obrigatório é fail-closed.
 | `cert_digest` não é sha256 hex de 64 | **não** (falha antes da rede) | bloqueada |
 | resposta sem eco do `cert_digest` | **não** | bloqueada |
 | resposta com `posture: null` | **não** | bloqueada |
+| `200` + `Abstain` + `stale_or_unknown_cert` (digest forjado/obsoleto) | **não** | bloqueada |
+| `receipt_mac` ausente/adulterado com segredo configurado | **não** (`invalid_or_missing_receipt_mac`) | bloqueada |
 
 Defesa em profundidade: o gate decide *se escreve* o pedido; o helper root
 decide *se executa* o switch. Nenhum dos dois confia no outro.
 
-### O que o AETHER verifica de fato (auditoria em `f1cc5cf`)
+### O que o AETHER verifica de fato (contrato de `48eb123`)
 
-Lido em `src/api/mod.rs` (`verdict_route`, ~linha 2321) e `src/core/verdict.rs`:
+Lido em `src/api/mod.rs` — `CERT_WINDOW` (linha 373), `s0_json_fields`
+(1194, `cert_digest` em 1202/1222), `observe_cert`/`cert_is_fresh`/`receipt_mac`
+(2358–2415) e `verdict_route` (2520) — e em `src/core/verdict.rs` (`verdict_derive`).
 
 | Campo | O que o AETHER faz |
 |---|---|
 | `x-aether-hitl` | **verifica** segredo server-side quando `authority >= 255`; sem ele, `403` + `Propose/needs_hitl` |
-| `cert_digest` | **só formato**: 64 hex (`~2338-2344`) → vira `has_certificate: cert_digest.is_some()` (`~2422`); nunca é comparado com o certificado do S0 |
+| `cert_digest` | **formato + frescor** (`48eb123`): 64 hex (`400` se malformado) e, depois, confrontado com o S0 vivo — quadro corrente **ou** algum dos 16 últimos que a borda observou (`cert_is_fresh`); forjado/obsoleto ⇒ `200 / Abstain / stale_or_unknown_cert` |
+| `artifact_digest` | opcional, 64 hex (`400` se malformado); ecoado e coberto pelo recibo (não influencia o veredito) |
 | `has_certificate` | único uso em `verdict_derive`: sem ele o veredito é `Abstain/no_evidence` (`verdict.rs:219`) |
 | `posture` | derivada do S0 **do servidor**, nunca do cliente; S0 ausente ⇒ `Abstain` + `posture: null` |
-| eco na resposta | devolve o mesmo `cert_digest` recebido, sem assinar nada |
+| `receipt_mac` | HMAC-SHA256 (hex) sobre `aether.receipt/1\|<tick>\|<posture>\|<cert_digest>\|<artifact_digest\|none>\|<verdict>\|<effect_allowed>`, só em `Act ∧ effect_allowed` e com segredo configurado; caso contrário `null` |
+| eco na resposta | devolve `cert_digest`, `artifact_digest`, `tick` e `posture` do S0 corrente |
 | `effect_allowed` | invariante `verdict == Act && effect_allowed(authority, effect, posture)` |
+| `GET /v1/aether/posture` | expõe `s0.cert_digest` (`s0_json_fields`, 1222): é como o cliente pede à borda o digest que **ela** aceita, sem corrida de quadro |
 
-Conclusão: **a borda do AETHER não amarra o veredito ao certificado que ele
-próprio assinou no S0.** Um `cert_digest` inventado, desde que tenha 64
-caracteres hex, satisfaz `has_certificate`. Por isso o vínculo é feito no
-nosso lado:
+O vínculo agora é dos dois lados:
 
 1. o `cert_digest` enviado é o do `S0Snapshot` (offset 40, 32 B) — o dado que o
    próprio AETHER publica em `aether_s0.bin` (governor: `sha256(frame32)`);
-2. o gate exige que a resposta **ecoe** exatamente esse digest;
-3. exige `posture` não nula (o AETHER mediu) — sem S0 ele responde
-   `Abstain/posture=null`;
+2. a borda só aceita o quadro corrente ou um dos 16 últimos que ela observou
+   (`VecDeque<(tick, digest)>` alimentado a cada leitura de postura); qualquer
+   outro digest (mesmo 64 hex válido) ⇒ `Abstain/stale_or_unknown_cert`;
+3. o gate exige que a resposta **ecoe** exatamente esse digest e um `posture`
+   não nulo (o AETHER mediu) — sem S0 ele responde `Abstain/posture=null`;
 4. sem certificado ou com valor malformado o gate recusa **antes da rede**;
-5. o conteúdo continua amarrado no `verdict_digest` que o helper root confere
+5. com segredo disponível (`AETHER_RECEIPT_SECRET` → `AETHER_HITL_TOKEN` → o
+   token do próprio pedido, este só quando `NOSD_NIX_REQUIRE_RECEIPT_MAC=1` ou
+   `require_receipt_mac` no gate) o cliente recomputa o `receipt_mac` sobre os
+   campos ecoados e recusa (`invalid_or_missing_receipt_mac`) se faltar ou não
+   bater — recibo válido prova que **aquela** borda emitiu aquele `Act` para
+   aquele certificado, aquele artefato e aquele tick;
+6. o conteúdo continua amarrado no `verdict_digest` que o helper root confere
    contra `sha256(/etc/nixos/ai-managed.nix)`.
 
 Medido no smoke (2026-11-30): o `cert_digest` **roda a cada frame**
 (`aether-governor`: `sha256(frame32)`), então ele identifica o *quadro* contra o
-qual o veredito foi emitido, não uma identidade longa do host. Comparar o
-certificado da proposta com o do confirm não é invariante — cada um registra o
-seu momento.
+qual o veredito foi emitido, não uma identidade longa do host — a janela de 16
+quadros é curta (segundos, não minutos). Comparar o certificado da proposta com
+o do confirm não é invariante: cada um registra o seu momento.
 
-O que ainda **não** é criptográfico: o S0 só tem CRC32 de `[0..76]`, então a
-amarração é de consistência (o cliente usa o digest que o servidor publicou),
-não de assinatura. Fechar isso exigiria o AETHER comparar o `cert_digest`
-recebido com o do S0 atual e assinar o par (cert, veredito) — mudança no
-AETHER, fora do escopo do `nix-jarbas`.
+### O que continua não sendo criptográfico
+
+- **O S0 não é assinado.** O frame de 80 B só tem `crc32` de `[0..76]`
+  (`src/core/s0_snapshot.rs`): integridade contra corrupção, não autenticação.
+  A borda não prova ao cliente que os bytes do S0 vieram do governor correto.
+- **A janela é de observação, não de história.** Ela cobre o que a borda viu;
+  um cliente que lê `aether_s0.bin` direto do disco depende do round-trip curto
+  — ou pede `s0.cert_digest` ao próprio AETHER.
+- **O recibo é segredo compartilhado** (`AETHER_HITL_TOKEN`, AETHER §10.5), não
+  assinatura pública: quem tem o segredo pode recomputar/forjar um `receipt_mac`.
+  Ele prova *emissão* (`aquela` borda, `aquele` certificado, artefato e tick) e
+  detecta borda errada/versão antiga — não substitui uma PKI.
+- **O canônico não cobre `authority`/`effect`**: dois pedidos no mesmo tick e
+  para o mesmo artefato, um com `200` e outro com `255`, produzem o mesmo
+  `receipt_mac`. A autoridade continua barrada por `x-aether-hitl` e pela
+  escada de veredito; o vínculo do conteúdo continua no `verdict_digest`.
 
 ## Allowlist / denylist de `ai-managed.nix`
 
@@ -204,7 +249,8 @@ Variáveis de ambiente lidas: `NOSD_DATA_DIR`, `NOSD_AI_MANAGED_PATH`,
 # /etc/nixos/configuration.nix
 imports = [ ./cortex-nix-ring.nix ];   # re-export; no checkout é ../nix/modules/
 services.jarbasCortexRing.enable = true;   # já é o estado deste repo
-# armRing/autoSwitch/buildVmFirst/twoPhase ficam nos defaults fail-closed
+# armRing/buildVmFirst/twoPhase/receiptSecretFile ficam nos defaults fail-closed
+# (autoSwitch/requireHitlConfirm foram removidas em 2026-11-30: sem consumidor)
 ```
 
 Para armar de verdade é preciso `armRing = true` (exporta `NOSD_NIX_RING=1`
@@ -217,13 +263,17 @@ helper ignora o pedido e o gate não escreve `nix-confirm.request`.
 python -m unittest discover -s python/jarbas_system0/tests -v
 ```
 
-16 casos: 10 em `tests/test_nix_ring_gate.py` e 6 em `tests/test_nx_ring_shim.py`
-(wrapper `scripts/nx-ring.py`: aviso de depreciação, `validate`/`apply`
-desarmado e armado, `confirm` sem HITL, `rollback`/`status`). O gate cobre allowlist (`boot.loader`,
-`openssh`), fluxo completo 200/`Act` (com asserção do header e do payload),
-bloqueio sob 403/`Abstain`/`Propose`/offline/token ausente, TTL 600 s e
-emissão de rollback. O `opener` HTTP é injetado — nenhum teste depende de um
-AETHER real nem de `nix` instalado (`parse_cmd=None`).
+`python -m unittest discover -s python/jarbas_system0/tests` roda a suíte
+inteira (101 casos no momento desta nota). O gate cobre allowlist
+(`boot.loader`, `openssh`), `_ = allowed` rejeitado, ReDoS (orçamento < 0,5 s
+para 64 KiB de `a.b.c…`), JSON render/rejeições, fluxo completo 200/`Act`
+(com asserção do header e do payload), bloqueio sob
+403/`Abstain`/`Propose`/offline/token ausente, `Act` sem `effect_allowed`
+booleano, TTL 600 s, recibo HMAC exigido com o anel armado e emissão de
+rollback. `tests/test_nx_ring_shim.py` cobre o wrapper `scripts/nx-ring.py`
+(aviso de depreciação, `validate`/`apply` desarmado e armado, `confirm` sem
+HITL, `rollback`/`status`). O `opener` HTTP é injetado — nenhum teste depende
+de um AETHER real nem de `nix` instalado (`parse_cmd=None`).
 
 ## Verificação de eval (fecha o gap do `--parse`)
 
@@ -279,11 +329,12 @@ lib.mkMerge [ { …units… } (lib.mkIf (config.services ? nosd) { …env… }) 
   `flake.lock` — suficiente para o contrato do módulo, não para prometer o build
   do host. Rodar `nixos-rebuild build-vm` antes de armar o anel.
 
-- `nixos-rebuild build-vm/test/switch` **não** foram executados: só o parse
+- `nixos-rebuild build-vm/build/switch` **não** foram executados: só o parse
   (`nix-instantiate --parse` via WSL NixOS) foi provado neste host Windows.
 - O eval completo do módulo (`nixos-rebuild dry-build`) não rodou; a checagem
   foi sintática.
 - O contrato com o AETHER foi provado por injeção do `opener`, não contra um
-  servidor vivo nesta rodada (o gate real foi validado antes, em `f1cc5cf`).
-- `armRing`/`autoSwitch` continuam desligados por default: nada aqui "liga
+  servidor vivo nesta rodada (o gate real foi validado antes, em `f1cc5cf`; o
+  caminho do recibo foi provado ao vivo em 2026-11-30, contra `48eb123`).
+- `armRing` continua desligado por default: nada aqui "liga
   sozinho" numa instalação existente.

@@ -11,14 +11,23 @@ from __future__ import annotations
 
 import _bootstrap  # noqa: F401  (sys.path da raiz do repo)
 
+import hashlib
+import hmac
 import io
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
-from jarbas_system0.nix_ring_gate import CONFIRM_TTL_S, NixRingGate, sha256_hex
+from jarbas_system0.nix_ring_gate import (
+    CONFIRM_TTL_S,
+    RECEIPT_MISMATCH_REASON,
+    NixRingGate,
+    sha256_hex,
+)
 from jarbas_system0.runtime_bridge import (
     CARD_CONFIRMED,
     CARD_EXPIRED,
@@ -50,18 +59,37 @@ class _Resp:
 
 S0_CERT = bytes(range(1, 33))
 S0_CERT_HEX = S0_CERT.hex()
+RECEIPT_TICK = 7
 
 
-def _opener(status: int, body: dict | None):
+def _mac(payload: dict, secret: str) -> str:
+    artifact = payload.get("artifact_digest")
+    canonical = "aether.receipt/1|{}|{}|{}|{}|{}|{}".format(
+        payload["tick"],
+        payload["posture"],
+        payload["cert_digest"],
+        artifact if artifact else "none",
+        payload["verdict"],
+        "true" if payload["effect_allowed"] else "false",
+    )
+    return hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _opener(status: int, body: dict | None, *, receipt_secret: str | None = None):
     def _open(req, timeout=0):
         _open.last_headers = {k.lower(): v for k, v in req.header_items()}
         _open.last_body = json.loads(req.data.decode("utf-8"))
         # Como o AETHER real: ecoa o cert_digest recebido e, havendo S0, a
-        # postura medida.
+        # postura medida; com segredo, assina o recibo do `Act`.
         presented = dict(body or {})
         if _open.last_body.get("cert_digest"):
             presented.setdefault("cert_digest", _open.last_body["cert_digest"])
             presented.setdefault("posture", "Normal")
+        if receipt_secret is not None:
+            presented.setdefault("tick", RECEIPT_TICK)
+            presented.setdefault("artifact_digest", _open.last_body.get("artifact_digest"))
+            presented.setdefault("effect_allowed", True)
+            presented["receipt_mac"] = _mac(presented, receipt_secret)
         if 400 <= status:
             raise urllib.error.HTTPError(
                 req.full_url,
@@ -90,6 +118,10 @@ class _Clock:
 
 class RuntimeBridgeTests(unittest.TestCase):
     def setUp(self) -> None:
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AETHER_HITL_TOKEN", None)
         self._tmp = tempfile.TemporaryDirectory(prefix="jarbas_bridge_")
         self.tmp = Path(self._tmp.name)
         self.data_dir = self.tmp / "nosd"
@@ -256,6 +288,17 @@ class RuntimeBridgeTests(unittest.TestCase):
         reloaded = other.pending_hitl_cards()
         self.assertEqual([c["card_id"] for c in reloaded], [card_id])
 
+    def test_status_nao_escreve_em_disco(self) -> None:
+        b = self.bridge()
+        self.publish()
+        b.propose_nix_patch(self.nix(), "read-only", arm_ring=True)
+        before = self.cards_path.stat().st_mtime_ns
+        for _ in range(50):
+            b.status()
+        self.assertEqual(
+            self.cards_path.stat().st_mtime_ns, before, "leitura mutou o estado"
+        )
+
     # ── Fase 2: sanção ─────────────────────────────────────────────────────
 
     def test_approve_sem_token_nao_escreve_confirm(self) -> None:
@@ -310,6 +353,117 @@ class RuntimeBridgeTests(unittest.TestCase):
         self.assertEqual(op.last_body["artifact_digest"], staging)
         self.assertEqual(out["cert_digest"], S0_CERT_HEX)
         self.assertEqual(out["staging_digest"], staging)
+
+    def test_approve_recusa_staging_alterado_entre_propose_e_approve(self) -> None:
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True})
+        b = self.bridge(opener=op)
+        self.publish()
+        card_id = b.propose_nix_patch(self.nix(), "toctou", arm_ring=True)["card"]["card_id"]
+        # Troca de conteúdo entre a proposta e o clique humano (V-04).
+        (self.data_dir / "staging-ai-managed.nix").write_text(
+            "{ lib, pkgs, ... }:\n{\n  environment.systemPackages = [ ];\n"
+            "  services.nosd.enable = true;\n}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        out = b.approve_hitl_card(card_id, "dev-hitl-255")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"], "digest_mismatch")
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+        self.assertEqual(b.get_card(card_id)["status"], "denied")
+        self.assertEqual(op.last_body, {}, "nada foi enviado à borda")
+
+    def test_approve_confere_recibo_quando_aether_hitl_token_existe(self) -> None:
+        os.environ["AETHER_HITL_TOKEN"] = "dev-hitl-255"
+        op = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="dev-hitl-255"
+        )
+        b = self.bridge(opener=op)
+        self.publish()
+        card_id = b.propose_nix_patch(self.nix(), "recibo", arm_ring=True)["card"]["card_id"]
+        out = b.approve_hitl_card(card_id, "dev-hitl-255")
+        self.assertTrue(out["ok"], out)
+        confirm = (self.data_dir / "nix-confirm.request").read_text(encoding="utf-8")
+        self.assertIn("receipt_mac=", confirm)
+        self.assertIn(f"verdict_tick={RECEIPT_TICK}", confirm)
+
+    def test_approve_recibo_invalido_mantem_card_pendente(self) -> None:
+        os.environ["AETHER_HITL_TOKEN"] = "dev-hitl-255"
+        signed = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="dev-hitl-255"
+        )
+
+        def tampered(req, timeout=0):
+            resp = signed(req, timeout)
+            body = json.loads(resp.read().decode("utf-8"))
+            body["receipt_mac"] = "0" * 64
+            return _Resp(200, body)
+
+        b = self.bridge(opener=tampered)
+        self.publish()
+        card_id = b.propose_nix_patch(self.nix(), "recibo ruim", arm_ring=True)["card"]["card_id"]
+        out = b.approve_hitl_card(card_id, "dev-hitl-255")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["reason"], RECEIPT_MISMATCH_REASON)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+        self.assertEqual(b.get_card(card_id)["status"], CARD_PENDING)
+
+    def test_approve_guarda_recibo_e_tick_no_card(self) -> None:
+        os.environ["AETHER_HITL_TOKEN"] = "dev-hitl-255"
+        op = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="dev-hitl-255"
+        )
+        b = self.bridge(opener=op)
+        self.publish()
+        card_id = b.propose_nix_patch(self.nix(), "auditoria", arm_ring=True)["card"]["card_id"]
+        out = b.approve_hitl_card(card_id, "dev-hitl-255")
+        self.assertTrue(out["ok"], out)
+        card = b.get_card(card_id)
+        self.assertEqual(card["status"], CARD_CONFIRMED)
+        self.assertEqual(card["verdict_tick"], RECEIPT_TICK)
+        self.assertTrue(card["receipt_mac"])
+        self.assertEqual(out["receipt_mac"], card["receipt_mac"])
+        # persistido em pending-hitl.json e sobrevive a restart
+        stored = json.loads(self.cards_path.read_text(encoding="utf-8"))["cards"]
+        recorded = [c for c in stored if c["card_id"] == card_id][0]
+        self.assertEqual(recorded["receipt_mac"], card["receipt_mac"])
+        self.assertEqual(recorded["verdict_tick"], RECEIPT_TICK)
+        reloaded = self.bridge(opener=op)
+        again = [
+            c
+            for c in reloaded.pending_hitl_cards(include_resolved=True)
+            if c["card_id"] == card_id
+        ][0]
+        self.assertEqual(again["receipt_mac"], card["receipt_mac"])
+
+    def test_approve_usa_receipt_secret_explicito(self) -> None:
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="segredo-s")
+        b = self.bridge(opener=op)
+        self.publish()
+        card_id = b.propose_nix_patch(self.nix(), "segredo", arm_ring=True)["card"]["card_id"]
+        out = b.approve_hitl_card(card_id, "dev-hitl-255", receipt_secret="segredo-s")
+        self.assertTrue(out["ok"], out)
+        self.assertTrue(b.get_card(card_id)["receipt_mac"])
+
+    def test_approve_abstain_stale_or_unknown_cert_mantem_pendente(self) -> None:
+        op = _opener(
+            200,
+            {
+                "verdict": "Abstain",
+                "effect_allowed": False,
+                "reason": "stale_or_unknown_cert",
+            },
+        )
+        b = self.bridge(opener=op)
+        self.publish()
+        card_id = b.propose_nix_patch(self.nix(), "cert vencido", arm_ring=True)["card"]["card_id"]
+        out = b.approve_hitl_card(card_id, "dev-hitl-255")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["verdict"], "Abstain")
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+        card = b.get_card(card_id)
+        self.assertEqual(card["status"], CARD_PENDING)
+        self.assertIsNone(card["receipt_mac"])
 
     def test_approve_sem_certificado_do_s0_recusa_antes_da_rede(self) -> None:
         op = _opener(200, {"verdict": "Act", "effect_allowed": True})

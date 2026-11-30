@@ -40,23 +40,12 @@
         ojPython.buildPythonApplication {
           pname = "openjarvis";
           version = "1.0.5+jarbas";
-          # O checkout do OpenJarvis é ignorado pelo git do repo pai, então
-          # NÃO entra na store do flake por caminho relativo. Em build local
-          # use --impure + JARBAS_OPENJARVIS_SRC apontando para o checkout.
-          # O fallback relativo cobre um dia o source virar parte do repo.
-          src =
-            let
-              envSrc = builtins.getEnv "JARBAS_OPENJARVIS_SRC";
-            in
-            if envSrc != "" then
-              builtins.path {
-                path = /. + envSrc;
-                name = "openjarvis-src";
-                filter = path: type:
-                  type == "directory"
-                  || builtins.match ".*(py|toml|md|json|mjs|ts|tsx|css|html|nix|sh|lock|cfg|txt|svg|png|woff2?|ogg|mp3|ica|js)$" path != null;
-              }
-            else ./OpenJarvis;
+          # Build puro (A2.7c): a fonte é o input `openjarvis-src` do flake, não
+          # um caminho lido do ambiente — `--impure` + JARBAS_OPENJARVIS_SRC
+          # deixaram de ser necessários e o input não é mais decorativo. O
+          # input já vem com o conteúdo fixado (path:./OpenJarvis), então o
+          # filtro antigo só criava variação entre builds.
+          src = openjarvis-src;
           pyproject = true;
           nativeBuildInputs = with ojPython; [
             hatchling
@@ -163,6 +152,10 @@
           # no FHS/CI vem de serie, no NixOS nao.
           unzip
           zip
+          # P3.5: lint/typecheck/shellcheck disponíveis no devShell.
+          ruff
+          mypy
+          shellcheck
           # CPU-only por decisão do plano: GPU vive no live USB (Fase 7)
           # Com `ollama-cuda` no WSL2 é o elo fraco que decidimos ELIMINAR.
           ollama
@@ -190,10 +183,27 @@
         '';
       };
 
+      # ── Checks: a suíte Python roda no `nix flake check` (P3.5) ───
+      checks.${system}.python-tests =
+        pkgs.runCommand "jarbas-python-tests" {
+          nativeBuildInputs = [ pkgs.python312 ];
+        } ''
+          cp -r ${./python} ./python
+          mkdir -p scripts
+          cp ${./scripts/nx-ring.py} scripts/nx-ring.py
+          cp ${./scripts/jarbas_socket_bridge.py} scripts/jarbas_socket_bridge.py
+          export PYTHONDONTWRITEBYTECODE=1
+          python -m unittest discover -s python/jarbas_system0/tests
+          touch $out
+        '';
+
       # ── Modulo NixOS exportado (Fase 0+): serviços do organismo ───
       # Uso: importar em configuration.nix do NixOS-WSL
       #   imports = [ inputs.jarbas.nixosModules.jarbas ];
-      nixosModules.jarbas = { config, lib, pkgs, ... }: {
+      # O estado declarado (tmpfiles) mora em `module/organismo.nix`; antes era
+      # copiado aqui e já tinha divergido (faltavam /bin/true, aether/, ...).
+      nixosModules.jarbas = { pkgs, ... }: {
+        imports = [ ./module/organismo.nix ];
         # Ollama como serviço declarado — CPU agora, GPU na Fase 7
         # com gate numérico tok/s (primeiro-boot do live USB).
         # NixOS 26.05: acceleration removido -> package (ollama-cpu/cuda/rocm/vulkan)
@@ -201,20 +211,6 @@
           enable = true;
           package = pkgs.ollama-cpu; # decisão: WSL2 = dev CPU-only
         };
-
-        # Estado do organismo em dir declarado — Fase 7 liga isto ao /persist
-        # (impermanence): memória, traces e telemetria viajam na USB.
-        # Nota: NixOS-WSL usa grupo "users" como primário do user nixos.
-        systemd.tmpfiles.rules = [
-          "d /var/lib/jarbas 0750 nixos users -"
-          "d /var/lib/jarbas/traces 0750 nixos users -"
-          "d /var/lib/jarbas/telemetry 0750 nixos users -"
-          "d /var/lib/jarbas/nsgdb 0750 nixos users -"
-        ];
-
-        # Fase 1: jarvis-backend.service, jarvis-frontend.service,
-        #         nsgdb.service, aether-daemon.service — cada um com
-        #         hardening (ProtectSystem=strict, StateDirectory=).
       };
 
       # ── Fase 7: nixosConfigurations.jarvis-live (isoImage) ────────

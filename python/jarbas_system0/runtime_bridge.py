@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .nix_ring_gate import CONFIRM_TTL_S, NixRingGate
+from .nix_ring_gate import CONFIRM_TTL_S, NixRingGate, atomic_write_text, sha256_hex
 from .system0 import System0Reader, System0View
 from .system0_gates import (
     MAX_DEFERRED,
@@ -95,6 +95,12 @@ class HitlCard:
     diff_preview: str = ""
     status: str = CARD_PENDING
     apply_request_path: str | None = None
+    #: ``(size, mtime_ns, dev, ino)`` do staging no momento da proposta;
+    #: divergência no approve é troca de conteúdo/inode (TOCTOU).
+    staged_stat: dict[str, Any] = field(default_factory=dict)
+    #: Recibo HMAC do `Act` e o quadro do S0 que ele cobre (auditoria).
+    receipt_mac: str = ""
+    verdict_tick: int | None = None
     attempts: list[dict[str, Any]] = field(default_factory=list)
     resolved_at: float | None = None
 
@@ -117,6 +123,9 @@ class HitlCard:
             "ttl_remaining_s": self.ttl_remaining(moment),
             "status": self.status,
             "apply_request_path": self.apply_request_path,
+            "staged_stat": dict(self.staged_stat),
+            "receipt_mac": self.receipt_mac or None,
+            "verdict_tick": self.verdict_tick,
             "diff_preview": self.diff_preview,
             "attempts": list(self.attempts),
         }
@@ -138,17 +147,39 @@ class HitlCard:
             diff_preview=str(raw.get("diff_preview", "")),
             status=str(raw.get("status", CARD_PENDING)),
             apply_request_path=raw.get("apply_request_path"),
+            staged_stat=dict(raw.get("staged_stat") or {}),
+            receipt_mac=str(raw.get("receipt_mac") or ""),
+            verdict_tick=(
+                int(raw["verdict_tick"])
+                if raw.get("verdict_tick") is not None
+                else None
+            ),
             attempts=list(raw.get("attempts") or []),
             resolved_at=raw.get("resolved_at"),
         )
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    """Escrita atômica com ``\\n`` (CRLF quebraria o ``sha256`` do digest)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    """Escrita atômica com ``\\n`` (CRLF quebraria o ``sha256`` do digest).
+
+    Delega ao helper único (:func:`jarbas_system0.nix_ring_gate.atomic_write_text`):
+    tmp com nome único + ``fsync`` + ``os.replace`` + ``GateError`` tipado.
+    """
+    atomic_write_text(path, text)
+
+
+def _stat_staged(path: str | Path) -> dict[str, Any]:
+    """Identidade física do staging: detecta troca de inode/conteúdo."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return {}
+    return {
+        "size": int(st.st_size),
+        "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+        "dev": int(getattr(st, "st_dev", 0)),
+        "ino": int(getattr(st, "st_ino", 0)),
+    }
 
 
 def _signed_cert_digest(view: Any) -> str | None:
@@ -343,6 +374,7 @@ class JarbasRuntimeBridge:
             expires_at=now + self.confirm_ttl_s,
             diff_preview=_diff_preview(previous, nix_text),
             apply_request_path=result.apply_request_path,
+            staged_stat=_stat_staged(result.staging_path),
         )
         self._cards[card.card_id] = card
         self._save_cards()
@@ -377,6 +409,7 @@ class JarbasRuntimeBridge:
         card_id: str,
         hitl_token: str,
         *,
+        receipt_secret: str | None = None,
         emit_rollback_on_deny: bool = False,
     ) -> dict[str, Any]:
         """Só grava ``nix-confirm.request`` com veredito ``200/Act``.
@@ -384,6 +417,11 @@ class JarbasRuntimeBridge:
         A evidência enviada à Fase 2 é o ``cert_digest`` do S0 que o AETHER
         publicou (não o digest do staging). Sem S0 assinado não há veredito
         possível: recusa antes de qualquer chamada de rede.
+
+        O recibo do ``Act`` é conferido pelo gate (``receipt_secret`` explícito
+        ou ``AETHER_HITL_TOKEN``/``AETHER_RECEIPT_SECRET`` do ambiente): recibo
+        ausente ou divergente não escreve confirm e o card permanece ``pending``.
+        Quando confirma, ``receipt_mac``/``verdict_tick`` ficam no card.
         """
         now = self.clock()
         self._expire_stale(now)
@@ -393,6 +431,33 @@ class JarbasRuntimeBridge:
                 "ok": False,
                 "error": f"card_{card.status}",
                 "card": card.as_dict(now),
+            }
+
+        # P1.4 (V-04): o humano aprovou o digest exibido no card. Se o staging
+        # mudou entre a proposta e o clique, o confirm não sai — senão o AETHER
+        # assinaria um conteúdo que ninguém aprovou.
+        mismatch = self._staging_mismatch(card)
+        if mismatch is not None:
+            card.status = CARD_DENIED
+            card.resolved_at = now
+            card.attempts.append(
+                {
+                    "at": now,
+                    "http_status": None,
+                    "verdict": None,
+                    "effect_allowed": None,
+                    "reason": "digest_mismatch",
+                    "note": "nix-confirm.request not written",
+                }
+            )
+            self._save_cards()
+            return {
+                "ok": False,
+                "error": "digest_mismatch",
+                "card": card.as_dict(now),
+                "reason": "conteúdo do staging mudou entre a proposta e a aprovação",
+                "detail": mismatch,
+                "note": "fail-closed: o confirm não é escrito",
             }
 
         cert = _signed_cert_digest(self.view())
@@ -421,6 +486,7 @@ class JarbasRuntimeBridge:
             card.staged_path,
             hitl_token,
             cert_digest=cert,
+            receipt_secret=receipt_secret,
             emit_rollback_on_deny=emit_rollback_on_deny,
         )
         attempt = {
@@ -435,6 +501,8 @@ class JarbasRuntimeBridge:
 
         if confirm.ok:
             card.status = CARD_CONFIRMED
+            card.receipt_mac = confirm.receipt_mac or ""
+            card.verdict_tick = confirm.verdict_tick
             card.resolved_at = now
         else:
             # 403/Propose/timeout não são terminais: o humano pode tentar de
@@ -448,6 +516,8 @@ class JarbasRuntimeBridge:
             "rollback_request_path": confirm.rollback_request_path,
             "staging_digest": confirm.staging_digest,
             "cert_digest": confirm.cert_digest,
+            "receipt_mac": confirm.receipt_mac,
+            "verdict_tick": confirm.verdict_tick,
             "http_status": confirm.verdict.http_status,
             "verdict": confirm.verdict.verdict,
             "effect_allowed": confirm.verdict.effect_allowed,
@@ -586,6 +656,9 @@ class JarbasRuntimeBridge:
         self._cards = cards
 
     def _save_cards(self) -> None:
+        now = self.clock()
+        self._expire_stale(now)
+        self._gc_cards(now)
         payload = {
             "schema": "jarbas.hitl-cards/1",
             "cards": [card.as_dict(self.clock()) | {"resolved_at": card.resolved_at}
@@ -593,15 +666,49 @@ class JarbasRuntimeBridge:
         }
         _atomic_write(self.cards_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
-    def _expire_stale(self, now: float) -> None:
+    def _staging_mismatch(self, card: HitlCard) -> str | None:
+        """Divergência do staging aprovado; ``None`` = pode seguir."""
+        try:
+            data = Path(card.staged_path).read_bytes()
+        except OSError as exc:
+            return f"staging ilegível: {exc}"
+        digest = sha256_hex(data)
+        if digest != card.staging_digest:
+            return f"digest esperado={card.staging_digest} atual={digest}"
+        recorded = card.staged_stat or {}
+        if recorded:
+            current = _stat_staged(card.staged_path)
+            for key in ("dev", "ino", "size"):
+                if key in recorded and current.get(key) != recorded[key]:
+                    return f"{key} mudou ({recorded[key]} -> {current.get(key)})"
+        return None
+
+    def _expire_stale(self, now: float) -> bool:
+        """Marca expirados **em memória**; persistir é do caminho de escrita.
+
+        Leitura (``status``/``get_card``/``pending_hitl_cards``) não pode
+        escrever em disco (A2.3c): GET que muta estado quebra cache/idempotência.
+        """
         changed = False
         for card in self._cards.values():
             if card.is_expired(now):
                 card.status = CARD_EXPIRED
                 card.resolved_at = now
                 changed = True
-        if changed:
-            self._save_cards()
+        return changed
+
+    def _gc_cards(self, now: float) -> None:
+        """GC amortizado dos cards terminais (roda só no caminho de escrita)."""
+        horizon = 7 * 24 * 3600
+        stale = [
+            card_id
+            for card_id, card in self._cards.items()
+            if card.status != CARD_PENDING
+            and card.resolved_at is not None
+            and now - card.resolved_at > horizon
+        ]
+        for card_id in stale:
+            self._cards.pop(card_id, None)
 
     def _require(self, card_id: str) -> HitlCard:
         try:

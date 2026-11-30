@@ -12,12 +12,18 @@ e qualquer processo local pode lê-los sem tocar no laço de 81,3 µs.
   coerência, confiança de identidade, energia livre, regime, papel, peers de
   LAN e os tempos de trabalho/cadência.
 
-Duas regras que este leitor herda do motor e não negocia:
+O layout/versão/CRC vivem em :mod:`jarbas_system0.contracts` — o leitor e a
+ponte externa usam a **mesma** validação (versão desconhecida é rejeitada).
+
+Três regras que este leitor herda do motor e não negocia:
 
 1. **Sem LWW.** Tick retrocedido é rejeitado (não sobrescreve); mesmo tick com
    digest diferente é contradição tipada — o chamador escala para humano.
 2. **Fail-closed.** Frame ausente/corrompido não vira zero silencioso: a view
    sai com ``admission="quarantine"`` e ``allows_effects=False``.
+3. **Sem congelamento silencioso.** ``older_tick`` (restart/rollback do
+   governor) é divergência de primeira classe: a view fica em ``quarantine``
+   até N leituras consecutivas com certificado novo re-ancorarem o epoch.
 
 A postura vem do S0 (é o AETHER que a assina); o frame de 32 B só acrescenta
 ``identity_confidence`` e os tempos, que o S0 não carrega.
@@ -28,28 +34,49 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import struct
 import tempfile
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+
+from .contracts import (
+    S0_AUTH_TIERS,
+    S0_BYTES,
+    S0_CERT_DIGEST_OFFSET,
+    S0_CRC_SPAN,
+    S0_FLAGS_OFFSET,
+    S0_MAGIC,
+    S0_NICHE_ROLE_OFFSET,
+    S0_SUPPORTED_VERSIONS,
+    S0_VERSION,
+    STATE_BYTES,
+    STATE_CRC_SPAN,
+    FrameError,
+    crc32,
+    pack_s0,
+    pack_state,
+    unpack_s0,
+    unpack_state,
+)
 
 # ---------------------------------------------------------------- contrato
 
-SNAPSHOT_BYTES = 80
-SNAPSHOT_MAGIC = b"AES0"
-SNAPSHOT_VERSION = 1
-SNAPSHOT_CRC_SPAN = 76
-_CERT_DIGEST_OFFSET = 40
-_NICHE_ROLE_OFFSET = 37
-_FLAGS_OFFSET = 38
+SNAPSHOT_BYTES = S0_BYTES
+SNAPSHOT_MAGIC = S0_MAGIC
+SNAPSHOT_VERSION = S0_VERSION
+SNAPSHOT_SUPPORTED_VERSIONS = S0_SUPPORTED_VERSIONS
+SNAPSHOT_CRC_SPAN = S0_CRC_SPAN
+_CERT_DIGEST_OFFSET = S0_CERT_DIGEST_OFFSET
+_NICHE_ROLE_OFFSET = S0_NICHE_ROLE_OFFSET
+_FLAGS_OFFSET = S0_FLAGS_OFFSET
 
-STATE_BYTES = 32
-STATE_CRC_SPAN = 28
+STATE_BYTES = STATE_BYTES
+STATE_CRC_SPAN = STATE_CRC_SPAN
 
 #: Bit 0 de ``flags``: o ``DegradationLatch`` está travado.
 FLAG_DEGRADED_LOCKED = 0b0000_0001
 #: Escada de autoridade publicada no frame (sem 255: sanção humana não viaja).
-AUTH_TIERS = (96, 120, 128, 200)
+AUTH_TIERS = tuple(S0_AUTH_TIERS)
 
 # Limiares da postura (idênticos a ``core/system_posture.rs``).
 IDENTITY_ALERT_THRESHOLD = 0.60
@@ -64,24 +91,14 @@ QUARANTINE_ERR = 0.50
 
 POSTURES = ("Normal", "DeepFocus", "HighThermalLoad", "IdentityAlert", "DegradedLocked")
 
+#: Leituras consecutivas de ``older_tick`` com certificado novo antes de
+#: re-ancorar o epoch (restart do governor). Antes disso: quarentena.
+REANCHOR_AFTER = 3
+
 
 def crc32_ieee(data: bytes) -> int:
-    """CRC-32 IEEE (polinômio refletido ``0xEDB88320``), igual ao do motor."""
-    crc = 0xFFFF_FFFF
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            mask = -(crc & 1)
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask)
-    return (~crc) & 0xFFFF_FFFF
-
-
-class FrameError(ValueError):
-    """Frame inválido. ``reason`` é estável para log/telemetria."""
-
-    def __init__(self, reason: str, detail: str = "") -> None:
-        super().__init__(f"{reason}: {detail}" if detail else reason)
-        self.reason = reason
+    """CRC-32 IEEE do contrato (nativo em ``zlib``, ~994× mais rápido)."""
+    return crc32(data)
 
 
 # ---------------------------------------------------------------- frames S0
@@ -103,53 +120,41 @@ class S0Snapshot:
 
     @classmethod
     def decode(cls, raw: bytes) -> S0Snapshot:
-        if len(raw) != SNAPSHOT_BYTES:
-            raise FrameError("bad_size", f"{len(raw)} bytes, esperado 80")
-        version, size = struct.unpack_from("<HH", raw, 4)
-        if raw[:4] != SNAPSHOT_MAGIC or version != SNAPSHOT_VERSION or size != 80:
-            raise FrameError(
-                "bad_header", f"magic/versão/tamanho {raw[:4]!r}/{version}/{size}"
-            )
-        (want_crc,) = struct.unpack_from("<I", raw, SNAPSHOT_CRC_SPAN)
-        if crc32_ieee(raw[:SNAPSHOT_CRC_SPAN]) != want_crc:
-            raise FrameError("bad_crc", "CRC-32 do S0 não confere")
-        (tick,) = struct.unpack_from("<Q", raw, 8)
-        r_order, free_energy, self_field_err = struct.unpack_from("<fff", raw, 16)
-        (contradictions,) = struct.unpack_from("<I", raw, 28)
-        (flags,) = struct.unpack_from("<H", raw, _FLAGS_OFFSET)
+        fields = unpack_s0(raw)
         return cls(
-            tick=tick,
-            r_order=r_order,
-            free_energy=free_energy,
-            self_field_err=self_field_err,
-            contradictions=contradictions,
-            flow_regime=raw[32],
-            niche_role=raw[_NICHE_ROLE_OFFSET],
-            flags=flags,
-            cert_digest=raw[_CERT_DIGEST_OFFSET : _CERT_DIGEST_OFFSET + 32],
+            tick=int(fields["tick"]),  # type: ignore[arg-type]
+            r_order=float(fields["r_order"]),  # type: ignore[arg-type]
+            free_energy=float(fields["free_energy"]),  # type: ignore[arg-type]
+            self_field_err=float(fields["self_field_err"]),  # type: ignore[arg-type]
+            contradictions=int(fields["contradictions"]),  # type: ignore[arg-type]
+            flow_regime=int(fields["flow_regime"]),  # type: ignore[arg-type]
+            niche_role=int(fields["niche_role"]),  # type: ignore[arg-type]
+            flags=int(fields["flags"]),  # type: ignore[arg-type]
+            cert_digest=fields["cert_digest"],  # type: ignore[arg-type]
+        )
+
+    @cached_property
+    def _encoded(self) -> bytes:
+        return pack_s0(
+            tick=self.tick,
+            r_order=self.r_order,
+            free_energy=self.free_energy,
+            self_field_err=self.self_field_err,
+            contradictions=self.contradictions,
+            flow_regime=self.flow_regime,
+            niche_role=self.niche_role,
+            flags=self.flags,
+            cert_digest=self.cert_digest,
         )
 
     def encode(self) -> bytes:
-        """Serializa no layout do contrato (útil para fixtures e testes)."""
-        body = bytearray(SNAPSHOT_CRC_SPAN)
-        body[0:4] = SNAPSHOT_MAGIC
-        struct.pack_into("<HH", body, 4, SNAPSHOT_VERSION, SNAPSHOT_BYTES)
-        struct.pack_into("<Q", body, 8, self.tick)
-        struct.pack_into(
-            "<fff", body, 16, self.r_order, self.free_energy, self.self_field_err
-        )
-        struct.pack_into("<I", body, 28, self.contradictions)
-        body[32] = self.flow_regime
-        body[33:37] = bytes(AUTH_TIERS)
-        body[_NICHE_ROLE_OFFSET] = self.niche_role
-        struct.pack_into("<H", body, _FLAGS_OFFSET, self.flags)
-        body[_CERT_DIGEST_OFFSET : _CERT_DIGEST_OFFSET + 32] = self.cert_digest
-        return bytes(body) + struct.pack("<I", crc32_ieee(bytes(body)))
+        """Serializa no layout do contrato (fixtures e testes)."""
+        return self._encoded
 
-    @property
+    @cached_property
     def content_digest(self) -> bytes:
         """SHA-256 do corpo canônico (76 B): identidade do conteúdo."""
-        return hashlib.sha256(self.encode()[:SNAPSHOT_CRC_SPAN]).digest()
+        return hashlib.sha256(self._encoded[:SNAPSHOT_CRC_SPAN]).digest()
 
     @property
     def cert_digest_hex(self) -> str:
@@ -167,6 +172,10 @@ class S0Snapshot:
         """Admissão fail-closed: allow, throttle, quarantine ou require_hitl."""
         if divergence == "same_tick_different_digest":
             return "require_hitl"
+        if divergence == "older_tick":
+            # Tick retrocedeu (restart/rollback do governor): o frame aceito
+            # pode estar obsoleto. Fail-closed até a re-ancoragem do epoch.
+            return "quarantine"
         values = (self.r_order, self.free_energy, self.self_field_err)
         if not all(_finite(v) for v in values):
             return "quarantine"
@@ -204,40 +213,29 @@ class GovernorState:
 
     @classmethod
     def decode(cls, raw: bytes) -> GovernorState:
-        if len(raw) != STATE_BYTES:
-            raise FrameError("bad_size", f"{len(raw)} bytes, esperado 32")
-        (want_crc,) = struct.unpack_from("<I", raw, STATE_CRC_SPAN)
-        if crc32_ieee(raw[:STATE_CRC_SPAN]) != want_crc:
-            raise FrameError("bad_crc", "CRC-32 do state não confere")
-        coherence_r, identity, free_energy = struct.unpack_from("<fff", raw, 0)
-        (lan_peers,) = struct.unpack_from("<H", raw, 14)
-        cycle_us, period_us = struct.unpack_from("<II", raw, 16)
+        fields = unpack_state(raw)
         return cls(
-            coherence_r=coherence_r,
-            identity_confidence=identity,
-            free_energy=free_energy,
-            flow_regime=raw[12],
-            niche_role=raw[13],
-            lan_peers=lan_peers,
-            cycle_us=cycle_us,
-            period_us=period_us,
+            coherence_r=float(fields["coherence_r"]),  # type: ignore[arg-type]
+            identity_confidence=float(fields["identity_confidence"]),  # type: ignore[arg-type]
+            free_energy=float(fields["free_energy"]),  # type: ignore[arg-type]
+            flow_regime=int(fields["flow_regime"]),  # type: ignore[arg-type]
+            niche_role=int(fields["niche_role"]),  # type: ignore[arg-type]
+            lan_peers=int(fields["lan_peers"]),  # type: ignore[arg-type]
+            cycle_us=int(fields["cycle_us"]),  # type: ignore[arg-type]
+            period_us=int(fields["period_us"]),  # type: ignore[arg-type]
         )
 
     def encode(self) -> bytes:
-        body = bytearray(STATE_CRC_SPAN)
-        struct.pack_into(
-            "<fff",
-            body,
-            0,
-            self.coherence_r,
-            self.identity_confidence,
-            self.free_energy,
+        return pack_state(
+            coherence_r=self.coherence_r,
+            identity_confidence=self.identity_confidence,
+            free_energy=self.free_energy,
+            flow_regime=self.flow_regime,
+            niche_role=self.niche_role,
+            lan_peers=self.lan_peers,
+            cycle_us=self.cycle_us,
+            period_us=self.period_us,
         )
-        body[12] = self.flow_regime
-        body[13] = self.niche_role
-        struct.pack_into("<H", body, 14, self.lan_peers)
-        struct.pack_into("<II", body, 16, self.cycle_us, self.period_us)
-        return bytes(body) + struct.pack("<I", crc32_ieee(bytes(body)))
 
 
 # ---------------------------------------------------------------- view
@@ -249,7 +247,8 @@ class System0View:
 
     ``posture`` é ``None`` sem S0: o AETHER não assina postura que não mediu e
     este leitor não inventa uma. ``error`` guarda o motivo tipado quando um dos
-    frames existe mas não é válido.
+    frames existe mas não é válido. ``epoch_reset`` marca a leitura em que um
+    ``older_tick`` persistente foi re-ancorado (restart do governor).
     """
 
     s0: S0Snapshot | None = None
@@ -258,6 +257,7 @@ class System0View:
     divergence: str | None = None
     error: str | None = None
     state_error: str | None = None
+    epoch_reset: bool = False
 
     @property
     def posture(self) -> str | None:
@@ -338,7 +338,17 @@ class System0View:
 
     @property
     def allows_effects(self) -> bool:
-        """Deny-default: sem S0 assinado não há permissão de efeito."""
+        """Deny-default: só admissão ``allow``/``throttle`` permite efeito.
+
+        Postura e admissão são fontes diferentes: a admissão já captura
+        quarentena por contradições/erro/regime/NaN, ``require_hitl`` e
+        ``older_tick``. Derivar de só uma das duas permitia efeito num quadro
+        em quarentena com postura ``Normal``.
+        """
+        if self.admission not in ("allow", "throttle"):
+            return False
+        # O frame de 32 B carrega o sinal de identidade, que a admissão do S0
+        # não vê; postura degradada por latch também não aparece no admit().
         return self.posture not in (None, "IdentityAlert", "DegradedLocked")
 
     def as_dict(self) -> dict[str, object]:
@@ -353,6 +363,7 @@ class System0View:
             "flow_regime": self.flow_regime,
             "cert_digest": self.cert_digest,
             "divergence": self.divergence,
+            "epoch_reset": self.epoch_reset,
             "source": self.source,
             "error": self.error,
             "state_error": self.state_error,
@@ -393,6 +404,11 @@ class System0Reader:
     ``error`` e ``admission="quarantine"`` (quem chama decide degradar). O
     tick aceito é lembrado entre leituras, então leitura antiga de arquivo
     substituído não "volta no tempo".
+
+    Um restart do governor publica ticks menores com certificado novo; o
+    leitor responde com ``quarantine`` (nunca ``allow`` cego) e re-ancora o
+    epoch após :data:`REANCHOR_AFTER` leituras consecutivas, marcando
+    ``epoch_reset`` na view.
     """
 
     def __init__(
@@ -405,6 +421,7 @@ class System0Reader:
             Path(state_path) if state_path is not None else default_state_path()
         )
         self._last_s0: S0Snapshot | None = None
+        self._older_streak = 0
 
     def read(self) -> System0View:
         error: str | None = None
@@ -419,15 +436,30 @@ class System0Reader:
             error = "io"
 
         divergence: str | None = None
+        epoch_reset = False
         if s0 is not None and self._last_s0 is not None:
             divergence = s0.reconcile(self._last_s0)
             if divergence is None:
                 self._last_s0 = s0
+                self._older_streak = 0
+            elif divergence == "older_tick" and s0.cert_digest != self._last_s0.cert_digest:
+                self._older_streak += 1
+                if self._older_streak >= REANCHOR_AFTER:
+                    # Evidência forte: N leituras consecutivas com certificado
+                    # novo. Só então o epoch é re-ancorado (sem allow cego).
+                    self._last_s0 = s0
+                    self._older_streak = 0
+                    divergence = None
+                    epoch_reset = True
+                else:
+                    s0 = self._last_s0
             else:
-                # Contradição ou retrocesso: não sobrescreve o aceito.
+                # Contradição, ou retrocesso com o mesmo certificado: não
+                # sobrescreve o aceito e não re-ancora.
                 s0 = self._last_s0
         elif s0 is not None:
             self._last_s0 = s0
+            self._older_streak = 0
 
         state: GovernorState | None = None
         state_error: str | None = None
@@ -447,6 +479,7 @@ class System0Reader:
             divergence=divergence,
             error=error,
             state_error=state_error,
+            epoch_reset=epoch_reset,
         )
 
     def last_accepted(self) -> S0Snapshot | None:
@@ -456,6 +489,7 @@ class System0Reader:
     def reset(self) -> None:
         """Esquece o tick aceito (ex.: troca de organismo numa federação)."""
         self._last_s0 = None
+        self._older_streak = 0
 
 
 def read_system0(
@@ -475,11 +509,14 @@ __all__ = [
     "IDENTITY_ALERT_THRESHOLD",
     "POSTURES",
     "QUARANTINE_ERR",
+    "REANCHOR_AFTER",
     "REGIME_CRITICAL",
     "REGIME_DEEP_FOCUS",
     "S0Snapshot",
     "SNAPSHOT_BYTES",
+    "SNAPSHOT_CRC_SPAN",
     "SNAPSHOT_MAGIC",
+    "SNAPSHOT_SUPPORTED_VERSIONS",
     "SNAPSHOT_VERSION",
     "STATE_BYTES",
     "System0Reader",

@@ -66,7 +66,8 @@ O anel que reescreve `/etc/nixos/ai-managed.nix` tem **uma** implementação:
 | re-export de compatibilidade | `module/cortex-nix-ring.nix` — só `imports` do módulo canônico (dois layouts: checkout e `/etc/nixos/`) |
 | shim de CLI deprecado | `scripts/nx-ring.py` — traduz argv e delega ao gate; sem validação/staging próprios |
 
-Fluxo `G3.2`: `staging` → `nix-apply.request` → `build-vm` → `nixos-rebuild test`
+Fluxo `G3.2`: `staging` → `nix-apply.request` → `build-vm` → `nixos-rebuild build`
+(Fase 1 sem ativação — nenhum `activationScript` roda antes do veredito)
 → **veredito AETHER** (`POST /v1/aether/verdict` com `x-aether-hitl`,
 `authority: 255`, `verdict_digest == sha256(ai-managed.nix)`) → `nix-confirm.request`
 (TTL 600 s) → `nixos-rebuild switch`. Nada disso roda sem `armRing = true`.

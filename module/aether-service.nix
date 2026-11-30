@@ -26,6 +26,11 @@ let
   restartBackoffSec = 5;
   startLimitBurst = 5;
   startLimitIntervalSec = 60;
+
+  # A2.5f: verificação opcional de integridade do binário mutável. Quando
+  # `packageHash` está definido, `ExecStartPre` falha antes de executar o
+  # binário se o sha256 não conferir (fail-closed na cadeia de suprimentos).
+  hashFile = pkgs.writeText "aether-api.sha256" "${cfg.packageHash}  ${cfg.package}\n";
 in
 {
   options.services.aether-api = {
@@ -34,10 +39,31 @@ in
     package = lib.mkOption {
       type = lib.types.str;
       # "aetherPackage": build Linux do repo AETHER irmao; override via
-      # JARBAS_AETHER_BIN ou pela propria opcao.
+      # JARBAS_AETHER_BIN ou pela propria opcao. Preferir caminho do store
+      # (/nix/store/...) ou definir `packageHash`.
       default = envOr "JARBAS_AETHER_BIN"
         (toString ../../AETHER/target/release/aether-api);
       description = "Binario aether-api (build Linux do repo AETHER).";
+    };
+
+    packageHash = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        sha256 (hex ou SRI) esperado do binário `package`. Quando definido, um
+        `ExecStartPre` verifica o hash e a unit falha fechada se o arquivo
+        mutável mudou sem atualização explícita.
+      '';
+    };
+
+    hitlTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Arquivo de ambiente (root-only, formato `AETHER_HITL_TOKEN=...`) com o
+        segredo HITL que a borda usa para assinar o `receipt_mac`. Vai para a
+        unit como EnvironmentFile — nunca em argv (`/proc` exposto).
+      '';
     };
 
     nsgdbBin = lib.mkOption {
@@ -66,11 +92,16 @@ in
       serviceConfig = {
         Type = "simple";
         User = cfg.user;
-        ExecStart = lib.concatStringsSep " " [
-          "${cfg.package} 127.0.0.1:${toString cfg.port}"
-          "--ledger ${cfg.stateDir}/aether/ledger.jsonl"
-          "--sgdb-outbox ${cfg.stateDir}/aether/outbox.jsonl"
-          "--sgdb stdio:${cfg.nsgdbBin}"
+        # A2.5g: argv como lista — caminho com espaço não quebra o split.
+        ExecStart = [
+          "${cfg.package}"
+          "127.0.0.1:${toString cfg.port}"
+          "--ledger"
+          "${cfg.stateDir}/aether/ledger.jsonl"
+          "--sgdb-outbox"
+          "${cfg.stateDir}/aether/outbox.jsonl"
+          "--sgdb"
+          "stdio:${cfg.nsgdbBin}"
         ];
         Restart = "always";
         # P1-11: backoff entre restarts — nunca respawn em rajada.
@@ -93,6 +124,23 @@ in
         NoNewPrivileges = true;
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
         ReadWritePaths = [ cfg.stateDir ];
+        # P3.4: hardening adicional (o binário não precisa de privilégio).
+        CapabilityBoundingSet = "";
+        AmbientCapabilities = [ ];
+        LockPersonality = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        RemoveIPC = true;
+        RestrictRealtime = true;
+        RestrictNamespaces = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [ "@system-service" "~@privileged" ];
+      } // lib.optionalAttrs (cfg.packageHash != null) {
+        ExecStartPre = "${pkgs.coreutils}/bin/sha256sum --check --status ${hashFile}";
+      } // lib.optionalAttrs (cfg.hitlTokenFile != null) {
+        EnvironmentFile = cfg.hitlTokenFile;
       };
       # P1-11: rate limit de START na seção [Unit] — após startLimitBurst
       # entradas em startLimitIntervalSec segundos, a unit entra em failed

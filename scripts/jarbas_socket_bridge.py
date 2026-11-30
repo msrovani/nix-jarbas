@@ -64,21 +64,24 @@ if str(_REPO_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "python"))
 
 # ---------------------------------------------------------------- constantes
+# O contrato binário vive no pacote (`jarbas_system0.contracts`): a ponte usa o
+# **mesmo** layout/versão/CRC em vez de reimplementar o codec com outro rigor.
+from jarbas_system0.contracts import (  # noqa: E402
+    S0_AUTH_TIERS,
+    S0_BYTES,
+    S0_CRC_SPAN,
+    S0_MAGIC,
+    S0_STRUCT,
+    S0_VERSION,
+    STATE_BYTES,
+    STATE_CRC_SPAN,
+    STATE_STRUCT,
+    FrameError as ContractFrameError,
+    unpack_s0,
+    unpack_state,
+)
 
-S0_BYTES = 80
-S0_MAGIC = b"AES0"
-S0_VERSION = 1
-S0_CRC_SPAN = 76
-S0_AUTH_TIERS = bytes((96, 120, 128, 200))
 S0_FLAG_DEGRADED_LOCKED = 0x0001
-
-STATE_BYTES = 32
-STATE_CRC_SPAN = 28
-
-S0_STRUCT = struct.Struct("<4sHHQfffIB4sBH32s4sI")
-# `<fffBBHII` do pedido original parava em 24 B: o layout real tem 4 bytes
-# reservados em 24..28 e o CRC em 28..32, então o descritor correto é o abaixo.
-STATE_STRUCT = struct.Struct("<fffBBHII4xI")
 
 POSTURE_NORMAL = 0
 POSTURE_DEEP_FOCUS = 1
@@ -106,8 +109,8 @@ NO_POSTURE_CODE = 255
 FLOAT_SCALE = 1_000_000
 
 
-class FrameError(ValueError):
-    """Frame binário fora do contrato (tamanho, magic, CRC ou layout)."""
+class FrameError(ContractFrameError):
+    """Frame binário fora do contrato (tamanho, magic, versão, CRC ou layout)."""
 
 
 # ------------------------------------------------------------------- helpers
@@ -190,47 +193,23 @@ class S0Frame:
 
 
 def decode_s0(raw: bytes) -> S0Frame:
-    """Decodifica os 80 bytes; qualquer desvio vira `FrameError`."""
-    if len(raw) != S0_BYTES:
-        raise FrameError(f"S0: {len(raw)} bytes (esperado {S0_BYTES})")
-    (
-        magic,
-        version,
-        declared,
-        tick,
-        r_order,
-        free_energy,
-        self_field_err,
-        contradictions,
-        flow_regime,
-        auth_tiers,
-        niche_role,
-        flags,
-        cert_digest,
-        _reserved,
-        crc,
-    ) = S0_STRUCT.unpack(raw)
-    if magic != S0_MAGIC:
-        raise FrameError(f"S0: magic {magic!r} (esperado {S0_MAGIC!r})")
-    if declared != S0_BYTES:
-        raise FrameError(f"S0: campo bytes={declared} (esperado {S0_BYTES})")
-    if auth_tiers != S0_AUTH_TIERS:
-        raise FrameError(f"S0: auth_tiers {auth_tiers.hex()} != escada 96/120/128/200")
-    want = crc32_ieee(raw[:S0_CRC_SPAN])
-    if want != crc:
-        raise FrameError(f"S0: crc32 {crc:#010x} != {want:#010x}")
+    """Decodifica os 80 bytes pelo contrato único; qualquer desvio é `FrameError`."""
+    try:
+        fields = unpack_s0(raw)
+    except ContractFrameError as exc:
+        raise FrameError(str(exc)) from exc
     return S0Frame(
-        tick=tick,
-        r_order=r_order,
-        free_energy=free_energy,
-        self_field_err=self_field_err,
-        contradictions=contradictions,
-        flow_regime=flow_regime,
-        niche_role=niche_role,
-        flags=flags,
-        cert_digest=cert_digest,
-        auth_tiers=auth_tiers,
-        version=version,
+        tick=int(fields["tick"]),  # type: ignore[arg-type]
+        r_order=float(fields["r_order"]),  # type: ignore[arg-type]
+        free_energy=float(fields["free_energy"]),  # type: ignore[arg-type]
+        self_field_err=float(fields["self_field_err"]),  # type: ignore[arg-type]
+        contradictions=int(fields["contradictions"]),  # type: ignore[arg-type]
+        flow_regime=int(fields["flow_regime"]),  # type: ignore[arg-type]
+        niche_role=int(fields["niche_role"]),  # type: ignore[arg-type]
+        flags=int(fields["flags"]),  # type: ignore[arg-type]
+        cert_digest=fields["cert_digest"],  # type: ignore[arg-type]
+        auth_tiers=fields["auth_tiers"],  # type: ignore[arg-type]
+        version=int(fields["version"]),  # type: ignore[arg-type]
         raw=raw,
     )
 
@@ -317,34 +296,20 @@ class GovernorState:
 
 
 def decode_state(raw: bytes) -> GovernorState:
-    """Decodifica os 32 bytes; CRC-32 sobre 0..28 é o juiz."""
-    if len(raw) != STATE_BYTES:
-        raise FrameError(f"state: {len(raw)} bytes (esperado {STATE_BYTES})")
-    (
-        coherence_r,
-        identity_confidence,
-        free_energy,
-        flow_regime,
-        niche_role,
-        lan_peers,
-        cycle_us,
-        period_us,
-        crc,
-    ) = STATE_STRUCT.unpack(raw)
-    want = crc32_ieee(raw[:STATE_CRC_SPAN])
-    if want != crc:
-        raise FrameError(f"state: crc32 {crc:#010x} != {want:#010x}")
-    if not (_finite(coherence_r) and _finite(identity_confidence) and _finite(free_energy)):
-        raise FrameError("state: campo float não finito")
+    """Decodifica os 32 bytes pelo contrato único; CRC-32 sobre 0..28 é o juiz."""
+    try:
+        fields = unpack_state(raw)
+    except ContractFrameError as exc:
+        raise FrameError(str(exc)) from exc
     return GovernorState(
-        coherence_r=coherence_r,
-        identity_confidence=identity_confidence,
-        free_energy=free_energy,
-        flow_regime=flow_regime,
-        niche_role=niche_role,
-        lan_peers=lan_peers,
-        cycle_us=cycle_us,
-        period_us=period_us,
+        coherence_r=float(fields["coherence_r"]),  # type: ignore[arg-type]
+        identity_confidence=float(fields["identity_confidence"]),  # type: ignore[arg-type]
+        free_energy=float(fields["free_energy"]),  # type: ignore[arg-type]
+        flow_regime=int(fields["flow_regime"]),  # type: ignore[arg-type]
+        niche_role=int(fields["niche_role"]),  # type: ignore[arg-type]
+        lan_peers=int(fields["lan_peers"]),  # type: ignore[arg-type]
+        cycle_us=int(fields["cycle_us"]),  # type: ignore[arg-type]
+        period_us=int(fields["period_us"]),  # type: ignore[arg-type]
         raw=raw,
     )
 
@@ -450,6 +415,8 @@ def read_frames(s0_path: Optional[str] = None, state_path: Optional[str] = None)
         errors.append(f"s0 ausente: {s0_file}")
     except FrameError as exc:
         errors.append(str(exc))
+    except OSError as exc:
+        errors.append(f"s0 ilegível: {exc}")
 
     state: Optional[GovernorState] = None
     try:
@@ -459,6 +426,8 @@ def read_frames(s0_path: Optional[str] = None, state_path: Optional[str] = None)
         errors.append(f"state ausente: {state_file}")
     except FrameError as exc:
         errors.append(str(exc))
+    except OSError as exc:
+        errors.append(f"state ilegível: {exc}")
 
     return System0(
         s0=s0,
@@ -887,7 +856,11 @@ def _run_bridge_command(args: argparse.Namespace) -> int:
         remaining = rounds
         try:
             while True:
-                _print_json(bridge.status())
+                try:
+                    _print_json(bridge.status())
+                except (BridgeError, OSError) as exc:
+                    print(f"erro: status indisponível: {exc}", file=sys.stderr)
+                    return 2
                 remaining -= 1
                 if remaining == 0:
                     return 0
@@ -901,9 +874,13 @@ def _run_bridge_command(args: argparse.Namespace) -> int:
         except OSError as exc:
             print(f"erro: não li {args.file}: {exc}", file=sys.stderr)
             return 2
-        result = bridge.propose_nix_patch(
-            nix_text, args.reason or "", arm_ring=args.arm_ring
-        )
+        try:
+            result = bridge.propose_nix_patch(
+                nix_text, args.reason or "", arm_ring=args.arm_ring
+            )
+        except (BridgeError, OSError) as exc:
+            print(f"erro: proposta falhou: {exc}", file=sys.stderr)
+            return 2
         _print_json(result)
         return 0 if result.get("ok") else 2
 
@@ -939,7 +916,6 @@ def _bridge_parent_parser() -> argparse.ArgumentParser:
     parent.add_argument("--url", default=None, help="base da borda AETHER")
     parent.add_argument("--s0", default=None, help="caminho do S0 (default: shared_dir)")
     parent.add_argument("--state", default=None, help="caminho do frame de 32 B")
-    parent.add_argument("--hitl-token-env", default=None, help=argparse.SUPPRESS)
     parent.add_argument(
         "--mode",
         default=None,
@@ -996,7 +972,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "nix-approve", help="Fase 2: veredito AETHER + confirm", parents=[shared]
     )
     approve.add_argument("--card", required=True, help="id do card pendente")
-    approve.add_argument("--hitl-token", default=None, help="segredo HITL (ou AETHER_HITL_TOKEN)")
+    approve.add_argument(
+        "--hitl",
+        "--hitl-token",
+        dest="hitl_token",
+        default=None,
+        help="segredo HITL (ou AETHER_HITL_TOKEN)",
+    )
 
     reject = commands.add_parser(
         "nix-reject", help="descarta o card e pede rollback", parents=[shared]
@@ -1047,7 +1029,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     client = AetherClient(args.url, token=args.token, hitl=args.hitl)
 
     if args.remote_posture:
-        _print_json(client.posture())
+        try:
+            _print_json(client.posture())
+        except AetherError as exc:
+            print(f"erro: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     if args.decide:
@@ -1060,7 +1046,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("erro: --decide deve ser um objeto {pergunta: spec}", file=sys.stderr)
             return 2
         state_digest = local.s0.content_digest if local.s0 else ""
-        response = client.decision(questions, state=state_digest)
+        try:
+            response = client.decision(questions, state=state_digest)
+        except AetherError as exc:
+            # Transporte fora do ar é operação, não "bug": mensagem curta e
+            # exit code, nunca traceback cru (A2.6c).
+            print(f"erro: {exc}", file=sys.stderr)
+            return 2
         _print_json(response)
         return 0
 

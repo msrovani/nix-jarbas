@@ -2,6 +2,108 @@
 
 Organismo completo: NixOS (corpo) + OpenJarvis (córtex) + neural-sgdb (hipocampo) + AETHER (cerebelo).
 
+## Correções da auditoria — V-01..V-10, A2.1–A2.7, S-01..S-09 (2026-11-30)
+
+Implementação do plano aprovado. Mudanças semânticas (não é refactor cosmético):
+
+- **Fase 1 não ativa mais configuração não aprovada (V-01).** O helper trocou
+  `nixos-rebuild test` por `nixos-rebuild build`; nenhum
+  `system.activationScripts` roda antes do veredito/HITL. `switch` continua
+  sendo a única ativação, na Fase 2.
+- **Allowlist efetiva + validador linear (V-02/V-06/A2.2d).** `_ = allowed`
+  virou erro (`attribute not allowlisted`); a extração de caminhos é linear
+  (sem regex com backtracking — orçamento de 64 KiB em < 0,5 s no teste),
+  ignora comentários e une continuações multilinha. Proposta JSON
+  (`packages`, `kernelModules`, `firmware`, `nosd.enable`) é renderizada por
+  template fixo; tipos estritos (`"false"` não é booleano).
+- **Recibo conferido no root (V-03/V-09).** Com `armRing && twoPhase` o helper
+  exige `receipt_mac` + `receipt_canonical`, recomputa o HMAC-SHA256 e amarra
+  o `artifact_digest` do canônico ao `sha256(target)`. Segredo por
+  `LoadCredential` (`receiptSecretFile`); sem segredo, Fase 2 recusa.
+  `receipt_mac_required()` passou a valer por default com o anel armado.
+- **TOCTOU do approve fechado (V-04).** `approve_hitl_card` recalcula digest e
+  `(dev,ino,size)` do staging antes da rede; divergência vira
+  `digest_mismatch`, card `denied`, nenhum `nix-confirm.request`.
+- **`older_tick` ⇒ quarentena (V-05/A2.2a).** `admit("older_tick")` devolve
+  `quarantine`; `allows_effects` passou a ser consequência da admissão (mais
+  identidade/postura). Após 3 leituras com certificado novo o epoch é
+  re-ancorado (`epoch_reset`), nunca "allow cego".
+- **Gate fail-closed e política antes da rede (V-10/A2.3d/e).** Em `enforce`,
+  tier reversível sem cliente de veredito é negado
+  (`verdict_client_missing`); `Act` sem `effect_allowed is True` é
+  `verdict_untrusted`; negação local não paga HTTP; `MODE_OFF` retorna antes de
+  ler frames; `AetherVerdictClient` delega a `fetch_aether_verdict`.
+- **Higiene do helper (V-07/A2.6a).** `realpath -e` + contenção em `$DATA` +
+  recusa de symlink; `install -o root -g nosd -m 0640` (sem `|| true`); log só
+  no journal; `flock -w 900` em vez de sair 0 com request pendente;
+  `/var/lib/nosd` 0770 root:nosd em `tmpfiles`, grupo `nosd` criado, e o path
+  unit agora observa `nix-confirm.request` (antes a Fase 2 só acordava por
+  `systemctl start` manual).
+- **Escrita atômica única (V-08/A2.6b).** `mkstemp` no mesmo diretório +
+  `fsync` + `os.replace`, `GateError` tipado; CLI reporta o erro sem traceback.
+- **Contrato binário único (A2.1b/A2.2c/S-05).** Novo
+  `python/jarbas_system0/contracts.py`; `system0.py`, a ponte e o CLI usam o
+  mesmo layout, a mesma escada e a mesma checagem de versão (`bad_version`).
+- **Leituras sem side effect (A2.3c/S-07).** `status()`/`get_card()` não
+  reescrevem `pending-hitl.json`; expiração/GC só no caminho de escrita.
+- **Performance (A2.3b/S-04).** `crc32` nativo (`zlib`) e `content_digest`
+  cacheado por frame.
+- **Build puro e hardening.** `flake.nix` usa o input `openjarvis-src` (fim do
+  `--impure`/`JARBAS_OPENJARVIS_SRC`), deduplica tmpfiles via
+  `module/organismo.nix`, ganha `checks.python-tests` e ruff/mypy/shellcheck no
+  devShell; `module/aether-service.nix` usa `ExecStart` em lista,
+  `packageHash` (sha256 verificado em `ExecStartPre`) e `hitlTokenFile` por
+  `EnvironmentFile`, com hardening extra de systemd.
+- **Inventário do laboratório:** `scripts/LAB-INVENTORY.md` classifica os 133
+  scripts históricos (fases 0–8) e separa o que é operacional.
+- **Limites honestos desta rodada:** single-writer/daemon root único (P2.1/P2.3)
+  ficaram na forma mínima (lock do consumidor + escrita atômica) e a migração
+  de propostas Nix livres antigas para JSON é manual. Não houve
+  `nixos-rebuild`/systemd real (Windows/Git Bash): validação feita foi
+  `nix-instantiate --parse` + eval dos dois módulos na WSL. Suíte: **101
+  testes OK**.
+
+## Recibo do veredito conferido no cliente (2026-11-30)
+
+O `aether` `48eb123` passou a recusar `cert_digest` forjado/obsoleto (janela de
+16 quadros) e a assinar o `Act` com `receipt_mac` (HMAC-SHA256 sobre
+`aether.receipt/1|<tick>|<posture>|<cert_digest>|<artifact_digest|none>|<verdict>|<effect_allowed>`).
+O gate agora fecha o outro lado da prova:
+
+| Antes | Depois |
+|---|---|
+| `Act` aceito só com eco do `cert_digest` + `posture` medida | `AETHER_HITL_TOKEN` presente ⇒ `receipt_mac` recomputado sobre os campos ecoados; ausente ou divergente recusa (`invalid_or_missing_receipt_mac`) antes de qualquer escrita |
+| `nix-confirm.request` sem o recibo | `verdict_tick` + `receipt_mac` + `receipt_canonical` gravados; o helper root confere o HMAC quando o anel está armado (ver seção de correções) |
+| `fetch_aether_verdict` só julgava status/veredito | mesmo veredicto, agora com `receipt_secret` opcional ou `AETHER_HITL_TOKEN` do ambiente |
+
+- Funções puras novas em `nix_ring_gate.py`: `receipt_canonical_string`,
+  `verify_receipt_mac` (stdlib `hmac` + `hashlib`, `compare_digest`) e
+  `receipt_secret_from_env`; `ConfirmResult` carrega `receipt_mac`/`verdict_tick`.
+  `artifact_digest` continua viajando como `sha256(staging)`.
+- Segredo do recibo: `receipt_secret` explícito → `AETHER_RECEIPT_SECRET` →
+  `AETHER_HITL_TOKEN` → token do próprio pedido (só com
+  `NOSD_NIX_REQUIRE_RECEIPT_MAC=1` ou `require_receipt_mac` no gate); pedir
+  recibo sem segredo é recusado (`receipt_secret_unavailable`) antes da rede.
+- Card confirmado guarda `receipt_mac`/`verdict_tick` em `pending-hitl.json`
+  (e sobrevive a restart); recibo inválido mantém o card `pending`.
+- Testes: 16 novos (`test_nix_ring_gate.py` 11, `test_runtime_bridge.py` 5) —
+  canônico/HMAC, recibo válido, adulterado, ausente, segredo explícito,
+  compatibilidade sem `AETHER_HITL_TOKEN`, fallback/precedência de segredo,
+  `Abstain/stale_or_unknown_cert`, e a ponte mantendo o card `pending` e
+  gravando a trilha do recibo quando confirma. Suíte: **86 testes OK**.
+- Smoke ao vivo via CLI (`nix-propose`/`nix-approve`, `aether-governor` +
+  `aether-api` em `127.0.0.1:18183`, `48eb123`): `Act` com `tick=78` e
+  `receipt_mac` conferido por recomputo independente (segredo certo `True`,
+  errado `False`), confirm com `verdict_tick`/`receipt_mac`, card `confirmed`
+  com a trilha; `cert_digest` forjado ⇒ `Abstain/stale_or_unknown_cert`; borda
+  falsa com recibo adulterado ou ausente ⇒ `invalid_or_missing_receipt_mac`
+  sem escrever confirm. Processos encerrados e temp limpo.
+- Limite honesto (AETHER §10.5): segredo compartilhado, não assinatura pública;
+  o canônico não cobre `authority`; o S0 só tem `crc32` (sem assinatura), então
+  o recibo prova emissão — não a autenticidade dos bytes do S0. No gate a
+  verificação sem segredo fica desligada; no helper root ela é fail-closed
+  quando o anel está armado (`requireReceiptMac`).
+
 ## Fase 2 amarrada ao certificado do S0 (2026-11-30)
 
 Auditoria do `POST /v1/aether/verdict` em `f1cc5cf` (`src/api/mod.rs:2321`,

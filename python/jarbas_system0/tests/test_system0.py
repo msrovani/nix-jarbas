@@ -221,7 +221,8 @@ def test_sem_lww_tick_retrocedido_nao_sobrescreve() -> None:
     retro = reader.read()
     assert retro.tick == 10, "tick 9 não volta no tempo"
     assert retro.divergence == "older_tick"
-    assert retro.admission == "allow", "o frame aceito segue sadio"
+    assert retro.admission == "quarantine", "epoch antigo não pode liberar efeito"
+    assert retro.allows_effects is False
 
     # Mesmo tick, conteúdo diferente: contradição tipada (sem LWW).
     s0_path.write_bytes(_s0(tick=10, contradictions=1).encode())
@@ -229,7 +230,7 @@ def test_sem_lww_tick_retrocedido_nao_sobrescreve() -> None:
     assert contra.tick == 10
     assert contra.divergence == "same_tick_different_digest"
     assert contra.admission == "require_hitl"
-    assert contra.allows_effects is True, "postura do frame aceito não muda"
+    assert contra.allows_effects is False, "contradição exige humano, não efeito"
 
 
 def test_admissao_degrada_por_sinal() -> None:
@@ -240,6 +241,43 @@ def test_admissao_degrada_por_sinal() -> None:
     assert System0View(s0=_s0(flow_regime=3)).admission == "quarantine"
     nan = System0View(s0=_s0(free_energy=float("nan")))
     assert nan.admission == "quarantine", "não-finito é o pior caso"
+
+
+def test_older_tick_reancora_apos_evidencia() -> None:
+    """Restart do governor: quarentena e depois re-ancoragem (nunca allow cego)."""
+    dir_ = _dir()
+    s0_path, state_path = _write(dir_, _s0(tick=10), _state())
+    reader = System0Reader(s0_path, state_path)
+    assert reader.read().admission == "allow"
+
+    # tick 78 -> restart -> tick 1, com certificado novo (roda a cada frame).
+    s0_path.write_bytes(_s0(tick=1, cert_digest=bytes(range(1, 33))).encode())
+    first = reader.read()
+    assert first.tick == 10, "frame antigo não é descartado no primeiro sinal"
+    assert first.divergence == "older_tick"
+    assert first.admission == "quarantine"
+    assert first.allows_effects is False
+
+    second = reader.read()
+    assert second.admission == "quarantine"
+
+    third = reader.read()
+    assert third.epoch_reset is True, "re-ancoragem após evidência persistente"
+    assert third.tick == 1
+    assert third.admission == "allow"
+
+
+def test_versao_desconhecida_e_rejeitada() -> None:
+    dir_ = _dir()
+    raw = bytearray(_s0().encode())
+    struct.pack_into("<H", raw, 4, 2)  # versão 2 com o mesmo layout
+    struct.pack_into("<I", raw, 76, crc32_ieee(bytes(raw[:76])))
+    s0_path, state_path = _write(dir_, None, _state())
+    s0_path.write_bytes(bytes(raw))
+    view = read_system0(s0_path, state_path)
+    assert view.error == "bad_version"
+    assert view.s0 is None
+    assert view.allows_effects is False
 
 
 def test_caminhos_respeitam_ambiente() -> None:

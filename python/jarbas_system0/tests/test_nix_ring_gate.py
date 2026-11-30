@@ -9,14 +9,27 @@ from __future__ import annotations
 
 import _bootstrap  # noqa: F401  (sys.path da raiz do repo)
 
+import hashlib
+import hmac
 import io
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
-from jarbas_system0.nix_ring_gate import CONFIRM_TTL_S, NixRingGate, sha256_hex
+from jarbas_system0.nix_ring_gate import (
+    CONFIRM_TTL_S,
+    RECEIPT_MISMATCH_REASON,
+    RECEIPT_SECRET_MISSING_REASON,
+    NixRingGate,
+    receipt_canonical_string,
+    sha256_hex,
+    validate_nix_text,
+    verify_receipt_mac,
+)
 
 
 class _Resp:
@@ -38,20 +51,52 @@ class _Resp:
 
 
 S0_CERT = "ab" * 32
+RECEIPT_TICK = 78
 
 
-def _opener(status: int, body: dict | None, *, echo_cert: bool = True):
+def _expected_mac(payload: dict, secret: str) -> str:
+    """HMAC do contrato `48eb123`, escrito à mão (não usa o módulo sob teste)."""
+    artifact = payload.get("artifact_digest")
+    canonical = "aether.receipt/1|{}|{}|{}|{}|{}|{}".format(
+        payload["tick"],
+        payload["posture"],
+        payload["cert_digest"],
+        artifact if artifact else "none",
+        payload["verdict"],
+        "true" if payload["effect_allowed"] else "false",
+    )
+    return hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _opener(
+    status: int,
+    body: dict | None,
+    *,
+    echo_cert: bool = True,
+    receipt_secret: str | None = None,
+    tamper_mac: bool = False,
+    omit_mac: bool = False,
+):
     def _open(req, timeout=0):
         # expõe o request para inspeção via atributo
         _open.last_request = req
         _open.last_headers = {k.lower(): v for k, v in req.header_items()}
         _open.last_body = json.loads(req.data.decode("utf-8"))
         presented = dict(body or {})
-        # AETHER real: ecoa o cert_digest e devolve a postura quando há S0.
-        sent = _open.last_body.get("cert_digest")
-        if echo_cert and sent:
-            presented.setdefault("cert_digest", sent)
+        # AETHER real: ecoa cert_digest/artifact_digest/tick, mede a postura e
+        # (com segredo) assina o recibo sobre os campos ecoados.
+        sent = _open.last_body
+        if echo_cert and sent.get("cert_digest"):
+            presented.setdefault("cert_digest", sent["cert_digest"])
             presented.setdefault("posture", "Normal")
+        if receipt_secret is not None:
+            presented.setdefault("tick", RECEIPT_TICK)
+            presented.setdefault("artifact_digest", sent.get("artifact_digest"))
+            presented.setdefault("effect_allowed", True)
+            if not omit_mac:
+                presented["receipt_mac"] = (
+                    "0" * 64 if tamper_mac else _expected_mac(presented, receipt_secret)
+                )
         if 400 <= status:
             raise urllib.error.HTTPError(req.full_url, status, "err", hdrs=None, fp=io.BytesIO(json.dumps(presented).encode("utf-8")))
         return _Resp(status, presented)
@@ -64,6 +109,18 @@ def _opener(status: int, body: dict | None, *, echo_cert: bool = True):
 
 class NixRingGateTests(unittest.TestCase):
     def setUp(self) -> None:
+        # Isola o ambiente: o segredo do recibo vem de AETHER_HITL_TOKEN.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (
+            "AETHER_HITL_TOKEN",
+            "AETHER_RECEIPT_SECRET",
+            "NOSD_NIX_REQUIRE_RECEIPT_MAC",
+            "NOSD_NIX_RING",
+            "NOSD_NIX_TWO_PHASE",
+        ):
+            os.environ.pop(name, None)
         self._tmp = tempfile.TemporaryDirectory(prefix="nx_ring_gate_")
         self.tmp = Path(self._tmp.name)
         self.data_dir = self.tmp / "nosd"
@@ -110,6 +167,86 @@ class NixRingGateTests(unittest.TestCase):
         self.assertIsNone(r.apply_request_path)
         self.assertFalse((self.data_dir / "nix-apply.request").exists())
         self.assertTrue(any("openssh" in e or "denied" in e.lower() for e in r.validation.errors))
+
+    def test_payload_adversarial_nao_tem_redos(self) -> None:
+        import time
+
+        payload = "{ ... }: {\n  " + "a" + ".a" * 4000 + "!\n}\n"
+        start = time.perf_counter()
+        result = validate_nix_text(payload, parse_cmd=None)
+        elapsed = time.perf_counter() - start
+        self.assertFalse(result.ok)
+        self.assertLess(elapsed, 0.5, f"validador cresceu com a entrada: {elapsed:.3f}s")
+
+    def test_comentario_nao_bloqueia_e_multilinha_nao_escapa(self) -> None:
+        commented = "{ ... }: {\n  # systemd.services nao e allowlist\n  environment.systemPackages = [ ];\n}\n"
+        self.assertTrue(validate_nix_text(commented, parse_cmd=None).ok)
+        multiline = "{ ... }: {\n  systemd\n    .services.pwn.enable = true;\n}\n"
+        result = validate_nix_text(multiline, parse_cmd=None)
+        self.assertFalse(result.ok)
+        self.assertTrue(any("systemd" in e for e in result.errors))
+
+    def test_proposta_json_renderiza_template_fixo(self) -> None:
+        g = self.gate()
+        proposal = json.dumps(
+            {
+                "packages": ["pkgs.htop"],
+                "kernelModules": ["coretemp"],
+                "firmware": [],
+                "nosd": {"enable": True},
+            }
+        )
+        r = g.propose_and_stage(proposal, arm_ring=False)
+        self.assertTrue(r.ok, r.validation.errors)
+        text = Path(r.staging_path).read_text(encoding="utf-8")
+        self.assertIn("environment.systemPackages", text)
+        self.assertIn("pkgs.htop", text)
+        self.assertIn('"coretemp"', text)
+        self.assertNotIn("activationScripts", text)
+
+    def test_proposta_json_rejeita_tipo_errado(self) -> None:
+        g = self.gate()
+        r = g.propose_and_stage('{"nosd": {"enable": "false"}}')
+        self.assertFalse(r.ok)
+        self.assertTrue(any("booleano" in e for e in r.validation.errors))
+
+    def test_proposta_json_rejeita_chave_desconhecida(self) -> None:
+        g = self.gate()
+        r = g.propose_and_stage('{"activationScripts": {"x": "pwn"}}')
+        self.assertFalse(r.ok)
+        self.assertTrue(any("não suportadas" in e for e in r.validation.errors))
+
+    def test_anel_armado_exige_recibo_por_default(self) -> None:
+        # V-09: com NOSD_NIX_RING=1 e two-phase, recibo é exigido sem env extra.
+        os.environ["NOSD_NIX_RING"] = "1"
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True})  # sem assinatura
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.verdict.reason, RECEIPT_MISMATCH_REASON)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_efeito_allowed_string_e_recusado(self) -> None:
+        def opener(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            return _Resp(
+                200,
+                {
+                    "verdict": "Act",
+                    "effect_allowed": "false",
+                    "cert_digest": body["cert_digest"],
+                    "posture": "Normal",
+                    "tick": 1,
+                },
+            )
+
+        g = self.gate(opener=opener)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertFalse(r.ok)
+        self.assertIn("booleano", r.verdict.reason)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
 
     # 2) fluxo completo Fase 1 -> veredito 200/Act -> Fase 2
     def test_fluxo_two_phase_200_act_escreve_confirm(self) -> None:
@@ -281,6 +418,188 @@ class NixRingGateTests(unittest.TestCase):
         self.assertFalse(r.ok)
         self.assertIn("postura", r.verdict.reason)
         self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    # 3c) recibo assinado (AETHER 48eb123)
+    def test_canonico_e_recibo_batem_com_o_contrato(self) -> None:
+        payload = {
+            "tick": RECEIPT_TICK,
+            "posture": "DeepFocus",
+            "cert_digest": S0_CERT,
+            "artifact_digest": "cd" * 32,
+            "verdict": "Act",
+            "effect_allowed": True,
+        }
+        payload["receipt_mac"] = _expected_mac(payload, "segredo")
+        self.assertEqual(
+            receipt_canonical_string(payload),
+            f"aether.receipt/1|{RECEIPT_TICK}|DeepFocus|{S0_CERT}|{'cd' * 32}|Act|true",
+        )
+        self.assertTrue(verify_receipt_mac(payload, "segredo"))
+        # qualquer campo coberto pelo canônico invalida o recibo
+        self.assertFalse(verify_receipt_mac({**payload, "tick": 79}, "segredo"))
+        self.assertFalse(verify_receipt_mac({**payload, "posture": "Normal"}, "segredo"))
+        self.assertFalse(
+            verify_receipt_mac({**payload, "artifact_digest": "ef" * 32}, "segredo")
+        )
+        self.assertFalse(verify_receipt_mac({**payload, "effect_allowed": False}, "segredo"))
+        self.assertFalse(verify_receipt_mac(payload, "outro-segredo"))
+        self.assertFalse(verify_receipt_mac(payload, ""))
+        self.assertFalse(
+            verify_receipt_mac(
+                {k: v for k, v in payload.items() if k != "receipt_mac"}, "segredo"
+            )
+        )
+        # ausência de artefato entra como `none`
+        sem_artefato = {**payload, "artifact_digest": None}
+        self.assertEqual(
+            receipt_canonical_string(sem_artefato),
+            f"aether.receipt/1|{RECEIPT_TICK}|DeepFocus|{S0_CERT}|none|Act|true",
+        )
+
+    def test_recibo_valido_grava_confirm_com_mac_e_tick(self) -> None:
+        os.environ["AETHER_HITL_TOKEN"] = "dev-hitl-255"
+        op = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="dev-hitl-255"
+        )
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertTrue(r.ok, r.note)
+        raw = r.verdict.raw or {}
+        self.assertEqual(r.receipt_mac, raw["receipt_mac"])
+        self.assertEqual(r.verdict_tick, RECEIPT_TICK)
+        self.assertTrue(verify_receipt_mac(raw, "dev-hitl-255"))
+        body = (self.data_dir / "nix-confirm.request").read_text(encoding="utf-8")
+        self.assertIn(f"receipt_mac={r.receipt_mac}", body)
+        self.assertIn(f"verdict_tick={RECEIPT_TICK}", body)
+
+    def test_recibo_adulterado_falha_fechado(self) -> None:
+        os.environ["AETHER_HITL_TOKEN"] = "dev-hitl-255"
+        op = _opener(
+            200,
+            {"verdict": "Act", "effect_allowed": True},
+            receipt_secret="dev-hitl-255",
+            tamper_mac=True,
+        )
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.verdict.reason, RECEIPT_MISMATCH_REASON)
+        self.assertEqual(r.verdict.http_status, 200)
+        self.assertIsNone(r.confirm_request_path)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_recibo_ausente_falha_fechado(self) -> None:
+        os.environ["AETHER_HITL_TOKEN"] = "dev-hitl-255"
+        op = _opener(
+            200,
+            {"verdict": "Act", "effect_allowed": True},
+            receipt_secret="dev-hitl-255",
+            omit_mac=True,
+        )
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.verdict.reason, RECEIPT_MISMATCH_REASON)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_recibo_conferido_com_segredo_explicito(self) -> None:
+        op = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="segredo-x"
+        )
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(
+            g.staging_path, "dev-hitl-255", cert_digest=S0_CERT, receipt_secret="segredo-x"
+        )
+        self.assertTrue(r.ok, r.note)
+        self.assertIsNotNone(r.receipt_mac)
+
+    def test_sem_aether_hitl_token_nao_exige_recibo(self) -> None:
+        # borda sem segredo configurado (ou anterior ao 48eb123): sem verificação
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True})
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertTrue(r.ok, r.note)
+        self.assertIsNone(r.receipt_mac)
+        self.assertIsNone(r.verdict_tick)
+        body = (self.data_dir / "nix-confirm.request").read_text(encoding="utf-8")
+        self.assertNotIn("receipt_mac=", body)
+
+    def test_abstain_stale_or_unknown_cert_falha_fechado(self) -> None:
+        # A borda recusou o certificado (janela de quadros): nada é escrito,
+        # mesmo com segredo configurado.
+        os.environ["AETHER_HITL_TOKEN"] = "dev-hitl-255"
+        op = _opener(
+            200,
+            {
+                "verdict": "Abstain",
+                "effect_allowed": False,
+                "reason": "stale_or_unknown_cert",
+            },
+            receipt_secret="dev-hitl-255",
+        )
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest="cd" * 32)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.verdict.http_status, 200)
+        self.assertEqual(r.verdict.verdict, "Abstain")
+        self.assertEqual((r.verdict.raw or {}).get("reason"), "stale_or_unknown_cert")
+        self.assertIsNone(r.confirm_request_path)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_require_receipt_mac_por_ambiente_confere_recibo(self) -> None:
+        # Flag de ambiente força a conferência; sem env de segredo o token
+        # HITL já enviado é o segredo (é o mesmo que a borda usa para assinar).
+        os.environ["NOSD_NIX_REQUIRE_RECEIPT_MAC"] = "1"
+        op = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="dev-hitl-255"
+        )
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertTrue(r.ok, r.note)
+        self.assertIsNotNone(r.receipt_mac)
+
+    def test_require_receipt_mac_recusa_segredo_vazio_explicito(self) -> None:
+        # Exigir recibo e passar segredo vazio é insolúvel: recusa antes da rede.
+        op = _opener(200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="s")
+        g = self.gate(opener=op, require_receipt_mac=True)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(
+            g.staging_path, "dev-hitl-255", cert_digest=S0_CERT, receipt_secret=""
+        )
+        self.assertFalse(r.ok)
+        self.assertEqual(r.verdict.reason, RECEIPT_SECRET_MISSING_REASON)
+        self.assertIsNone(op.last_request)
+        self.assertFalse((self.data_dir / "nix-confirm.request").exists())
+
+    def test_require_receipt_mac_cai_no_hitl_token(self) -> None:
+        # Sem env de segredo, o token HITL já enviado vira o segredo do recibo.
+        op = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="dev-hitl-255"
+        )
+        g = self.gate(opener=op, require_receipt_mac=True)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "dev-hitl-255", cert_digest=S0_CERT)
+        self.assertTrue(r.ok, r.note)
+        self.assertIsNotNone(r.receipt_mac)
+
+    def test_aether_receipt_secret_tem_precedencia_sobre_o_hitl_token(self) -> None:
+        os.environ["AETHER_HITL_TOKEN"] = "token-hitl"
+        os.environ["AETHER_RECEIPT_SECRET"] = "segredo-recibo"
+        op = _opener(
+            200, {"verdict": "Act", "effect_allowed": True}, receipt_secret="segredo-recibo"
+        )
+        g = self.gate(opener=op)
+        g.propose_and_stage(self.valid_nix(), arm_ring=True)
+        r = g.confirm_switch(g.staging_path, "token-hitl", cert_digest=S0_CERT)
+        self.assertTrue(r.ok, r.note)
+        self.assertIsNotNone(r.receipt_mac)
 
 
 if __name__ == "__main__":

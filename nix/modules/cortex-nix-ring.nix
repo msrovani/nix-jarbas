@@ -12,15 +12,16 @@
 # - o agente/daemon NÃO executa nixos-rebuild; ele escreve request files em
 #   /var/lib/nosd.
 # - systemd.path units observam nix-{apply,confirm,rollback}.request.
-# - helpers root (oneshot) fazem build-vm/test/switch/rollback.
-# - Fase 1 (apply): copia staging -> /etc/nixos/ai-managed.nix, build-vm
-#   (opcional) e nixos-rebuild test (boot default intacta).
-# - Fase 2 (confirm): só roda nixos-rebuild switch com nix-confirm.request
-#   válido (TTL 600s) e recibo de veredito AETHER (verdict_digest ==
-#   sha256(/etc/nixos/ai-managed.nix), verdict=Act, effect_allowed=true).
+# - helpers root (oneshot) fazem build/switch/rollback.
+# - Fase 1 (apply): realpath dentro de $DATA, cópia atômica com owner/modo e
+#   `nixos-rebuild build` — **sem ativação**. `nixos-rebuild test` rodava
+#   `system.activationScripts` como root antes de qualquer veredito (V-01).
+# - Fase 2 (confirm): só roda `nixos-rebuild switch` com nix-confirm.request
+#   válido (TTL 600s), recibo de veredito AETHER (verdict_digest ==
+#   sha256(ai-managed.nix), verdict=Act, effect_allowed=true) e, quando o anel
+#   está armado, `receipt_mac` conferido por HMAC no próprio root (V-03/V-09).
 #
-# Defaults fail-closed: armRing=false, autoSwitch=false, requireHitlConfirm=true,
-# buildVmFirst=true, twoPhase=true.
+# Defaults fail-closed: armRing=false, buildVmFirst=true, twoPhase=true.
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.jarbasCortexRing;
@@ -31,24 +32,86 @@ let
   # módulo legado). Quem mudar `managedFile` importa o arquivo por conta própria.
   defaultManaged = "/etc/nixos/ai-managed.nix";
 
+  # Recibo obrigatório quando o anel está armado e em two-phase; a opção
+  # sobrepõe explicitamente (inclusive para desligar em laboratório).
+  requireReceiptMac =
+    if cfg.requireReceiptMac == null then (cfg.twoPhase && cfg.armRing) else cfg.requireReceiptMac;
+
+  # Verificador do recibo: o helper root recomputa o HMAC sobre a string
+  # canônica assinada pela borda. O gate grava `receipt_canonical=` junto do
+  # `receipt_mac=` justamente para que quem tem o segredo possa conferir.
+  verifyReceipt = pkgs.writeText "nosd-verify-receipt.py" ''
+    import hashlib
+    import hmac
+    import sys
+
+    confirm_path, secret_path = sys.argv[1], sys.argv[2]
+    fields = {}
+    try:
+        with open(confirm_path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                key, sep, value = line.rstrip("\n").partition("=")
+                if sep:
+                    fields[key] = value
+    except OSError as exc:
+        print(f"confirm unreadable: {exc}", file=sys.stderr)
+        sys.exit(3)
+
+    canonical = fields.get("receipt_canonical", "")
+    mac = fields.get("receipt_mac", "")
+    if not canonical or not mac:
+        print("missing receipt_canonical/receipt_mac", file=sys.stderr)
+        sys.exit(3)
+
+    try:
+        with open(secret_path, "r", encoding="utf-8") as handle:
+            secret = handle.read().strip()
+    except OSError as exc:
+        print(f"receipt secret unreadable: {exc}", file=sys.stderr)
+        sys.exit(4)
+    if not secret:
+        print("receipt secret empty", file=sys.stderr)
+        sys.exit(4)
+
+    expected = hmac.new(
+        secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected, mac.strip().lower()):
+        print("receipt_mac mismatch", file=sys.stderr)
+        sys.exit(5)
+
+    parts = canonical.split("|")
+    if len(parts) != 7 or parts[0] != "aether.receipt/1":
+        print("receipt canonical malformed", file=sys.stderr)
+        sys.exit(6)
+
+    # 5º campo = artifact_digest (ou "none"); o helper confere contra o alvo.
+    print(parts[4])
+  '';
+
   applyScript = pkgs.writeShellScript "nosd-nix-apply" ''
     set -euo pipefail
     DATA="''${NOSD_DATA_DIR:-${dataDir}}"
     REQ="$DATA/nix-apply.request"
     CONFIRM="$DATA/nix-confirm.request"
-    LOG_LOCAL="$DATA/nix-apply.log"
-    LOG_FAT="/mnt/nixaios-log/nix-apply.log"
-    TARGET_DEFAULT="${managedFile}"
+    # Fonte única do alvo: a env exportada pela unit. O `target=` do request é
+    # ignorado (antes podia divergir de `managedFile`).
+    TARGET="''${NOSD_AI_MANAGED_PATH:-${managedFile}}"
     BUILD_VM_FIRST=${if cfg.buildVmFirst then "1" else "0"}
     TWO_PHASE=${if cfg.twoPhase then "1" else "0"}
+    REQUIRE_MAC="''${NOSD_NIX_REQUIRE_RECEIPT_MAC:-${if requireReceiptMac then "1" else "0"}}"
     CONFIRM_TTL=600
 
     log() {
-      msg="[$(${pkgs.coreutils}/bin/date -Is 2>/dev/null || ${pkgs.coreutils}/bin/date)] $*"
-      echo "$msg" | ${pkgs.coreutils}/bin/tee -a "$LOG_LOCAL" >/dev/null || true
-      if [ -d /mnt/nixaios-log ] && ${pkgs.util-linux}/bin/mountpoint -q /mnt/nixaios-log 2>/dev/null; then
-        echo "$msg" >> "$LOG_FAT" || true
-      fi
+      # journal (systemd captura stdout/stderr). Nunca escrever em arquivo que
+      # o usuário sem privilégio controla: era canal de log injection (V-07).
+      printf 'nosd-nix-ring[%s]: %s\n' "$$" "$*"
+    }
+
+    fail() {
+      log "FAIL $*"
+      rm -f "$REQ" "$CONFIRM"
+      exit 1
     }
 
     [ -f "$REQ" ] || exit 0
@@ -61,106 +124,104 @@ let
     fi
 
     exec 9>"$DATA/nix-apply.lock"
-    if ! ${pkgs.util-linux}/bin/flock -n 9; then
-      log "apply já em curso (lock) - a sair"
-      exit 0
-    fi
-
-    staging=$(${pkgs.gnugrep}/bin/grep '^staging=' "$REQ" | ${pkgs.coreutils}/bin/head -1 | ${pkgs.coreutils}/bin/cut -d= -f2-)
-    target="$TARGET_DEFAULT"
-
-    if [ -z "$staging" ] || [ ! -f "$staging" ]; then
-      log "FAIL missing staging"
-      rm -f "$REQ"
+    # Espera o lock em vez de desistir: sair com o request pendente fazia a
+    # path unit re-disparar em loop até start-limit (A2.4b), e o anel ficava
+    # surdo até `systemctl reset-failed`.
+    if ! ${pkgs.util-linux}/bin/flock -w 900 9; then
+      log "FAIL lock timeout - request preservado para o próximo disparo"
       exit 1
     fi
+    # Outra invocação pode ter consumido o request enquanto esperávamos.
+    [ -f "$REQ" ] || exit 0
 
-    if ! ${pkgs.nix}/bin/nix-instantiate --parse "$staging" >/dev/null 2>&1; then
-      log "FAIL parse $staging"
-      rm -f "$REQ"
-      exit 1
-    fi
-
-    case "$staging" in
+    staging=$(${pkgs.gnugrep}/bin/grep -m1 '^staging=' "$REQ" | ${pkgs.coreutils}/bin/cut -d= -f2- || true)
+    [ -n "$staging" ] || fail "missing staging"
+    [ -f "$staging" ] || fail "staging não é arquivo regular"
+    [ ! -L "$staging" ] || fail "staging é symlink - recusado"
+    staging_real=$(${pkgs.coreutils}/bin/realpath -e -- "$staging") || fail "realpath do staging"
+    case "$staging_real" in
       "$DATA"/*) ;;
-      *)
-        log "FAIL staging fora de $DATA ($staging) - recusado"
-        rm -f "$REQ"
-        exit 1
-        ;;
+      *) fail "staging fora de $DATA ($staging_real) - recusado" ;;
     esac
 
-    ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$target")"
-    ${pkgs.coreutils}/bin/cp -f "$staging" "$target"
-    ${pkgs.coreutils}/bin/chmod 0640 "$target" || true
-    ${pkgs.coreutils}/bin/chown root:nosd "$target" || true
-    log "copied $staging -> $target"
+    if ! ${pkgs.nix}/bin/nix-instantiate --parse "$staging_real" >/dev/null 2>&1; then
+      fail "parse $staging_real"
+    fi
+
+    ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$TARGET")"
+    # install atômico já com owner/modo; falha de hardening aborta o apply.
+    # Antes: chmod/chown com `|| true` deixavam o arquivo 0644/root:root em
+    # silêncio e o sintoma aparecia longe da causa (A2.6a).
+    ${pkgs.coreutils}/bin/install -o root -g nosd -m 0640 "$staging_real" "$TARGET" \
+      || fail "install $staging_real -> $TARGET"
+    log "copied $staging_real -> $TARGET"
 
     if command -v nixos-rebuild >/dev/null 2>&1; then
       if [ "$BUILD_VM_FIRST" = "1" ]; then
         log "build-vm (pre-switch)"
-        if ! ${pkgs.coreutils}/bin/timeout 900 nixos-rebuild build-vm 2>&1 | ${pkgs.coreutils}/bin/tee -a "$LOG_LOCAL"; then
-          log "build-vm FAIL - switch aborted"
-          rm -f "$REQ"
-          exit 1
-        fi
+        ${pkgs.coreutils}/bin/timeout 900 nixos-rebuild build-vm || fail "build-vm FAIL - switch abortado"
         log "build-vm OK"
       fi
 
-      # G3.2: Fase 1 sem confirm -> nixos-rebuild test (boot default intacta).
+      # Fase 1 NÃO ativa: `build` só constrói. `test` rodava o activation
+      # script como root antes de veredito/HITL (V-01).
       if [ "$TWO_PHASE" = "1" ] && [ ! -f "$CONFIRM" ]; then
-        log "fase 1: nixos-rebuild test (boot default intacta; switch exige nix.confirm + veredito AETHER)"
-        if ! ${pkgs.coreutils}/bin/timeout 900 nixos-rebuild test 2>&1 | ${pkgs.coreutils}/bin/tee -a "$LOG_LOCAL"; then
-          log "test FAIL - switch abortado"
-          rm -f "$REQ"
-          exit 1
-        fi
+        log "fase 1: nixos-rebuild build (sem ativação; switch exige confirm + veredito AETHER)"
+        ${pkgs.coreutils}/bin/timeout 900 nixos-rebuild build || fail "build FAIL - switch abortado"
         rm -f "$REQ"
-        log "test OK - aguarda nix-confirm.request (TTL ''${CONFIRM_TTL}s, veredito AETHER)"
+        log "build OK - aguarda nix-confirm.request (TTL ''${CONFIRM_TTL}s, veredito AETHER)"
         exit 0
       fi
 
-      # Fase 2: exige confirm válido + recibo AETHER.
+      # Fase 2: exige confirm válido + recibo AETHER (e recibo HMAC se armado).
       if [ "$TWO_PHASE" = "1" ]; then
-        cts=$(${pkgs.gnugrep}/bin/grep '^ts=' "$CONFIRM" | ${pkgs.coreutils}/bin/head -1 | ${pkgs.coreutils}/bin/cut -d= -f2)
+        cts=$(${pkgs.gnugrep}/bin/grep -m1 '^ts=' "$CONFIRM" | ${pkgs.coreutils}/bin/cut -d= -f2 || true)
         now=$(${pkgs.coreutils}/bin/date +%s)
-        if ! [[ "$cts" =~ ^[0-9]+$ ]]; then
-          log "FAIL confirm sem ts válido"
-          rm -f "$REQ" "$CONFIRM"
-          exit 1
+        if ! [[ "''${cts:-}" =~ ^[0-9]+$ ]]; then
+          fail "confirm sem ts válido"
         fi
         if [ $((now - cts)) -gt "$CONFIRM_TTL" ]; then
-          log "FAIL confirm expirado (TTL ''${CONFIRM_TTL}s) - refaça confirm"
-          rm -f "$REQ" "$CONFIRM"
-          exit 1
+          fail "confirm expirado (TTL ''${CONFIRM_TTL}s) - refaça confirm"
         fi
 
-        verdict_digest=$(${pkgs.gnugrep}/bin/grep '^verdict_digest=' "$CONFIRM" | ${pkgs.coreutils}/bin/head -1 | ${pkgs.coreutils}/bin/cut -d= -f2)
-        verdict=$(${pkgs.gnugrep}/bin/grep '^verdict=' "$CONFIRM" | ${pkgs.coreutils}/bin/head -1 | ${pkgs.coreutils}/bin/cut -d= -f2)
-        effect_allowed=$(${pkgs.gnugrep}/bin/grep '^effect_allowed=' "$CONFIRM" | ${pkgs.coreutils}/bin/head -1 | ${pkgs.coreutils}/bin/cut -d= -f2)
+        verdict_digest=$(${pkgs.gnugrep}/bin/grep -m1 '^verdict_digest=' "$CONFIRM" | ${pkgs.coreutils}/bin/cut -d= -f2 || true)
+        verdict=$(${pkgs.gnugrep}/bin/grep -m1 '^verdict=' "$CONFIRM" | ${pkgs.coreutils}/bin/cut -d= -f2 || true)
+        effect_allowed=$(${pkgs.gnugrep}/bin/grep -m1 '^effect_allowed=' "$CONFIRM" | ${pkgs.coreutils}/bin/cut -d= -f2 || true)
 
         if [ -z "$verdict_digest" ] || [ "$verdict" != "Act" ] || [ "$effect_allowed" != "true" ]; then
-          log "FAIL confirm sem recibo AETHER válido (verdict_digest/verdict/effect_allowed)"
-          rm -f "$REQ" "$CONFIRM"
-          exit 1
+          fail "confirm sem recibo AETHER válido (verdict_digest/verdict/effect_allowed)"
         fi
 
-        target_hash=$(${pkgs.coreutils}/bin/sha256sum "$target" | ${pkgs.coreutils}/bin/cut -d' ' -f1)
+        target_hash=$(${pkgs.coreutils}/bin/sha256sum "$TARGET" | ${pkgs.coreutils}/bin/cut -d' ' -f1)
         if [ "$target_hash" != "$verdict_digest" ]; then
-          log "FAIL verdict_digest não bate com sha256($target): expected=$verdict_digest got=$target_hash"
-          rm -f "$REQ" "$CONFIRM"
-          exit 1
+          fail "verdict_digest não bate com sha256($TARGET): expected=$verdict_digest got=$target_hash"
+        fi
+
+        if [ "$REQUIRE_MAC" = "1" ]; then
+          receipt_mac=$(${pkgs.gnugrep}/bin/grep -m1 '^receipt_mac=' "$CONFIRM" | ${pkgs.coreutils}/bin/cut -d= -f2- || true)
+          receipt_canonical=$(${pkgs.gnugrep}/bin/grep -m1 '^receipt_canonical=' "$CONFIRM" | ${pkgs.coreutils}/bin/cut -d= -f2- || true)
+          [ -n "$receipt_mac" ] || fail "receipt_mac ausente (anel armado exige recibo)"
+          [ -n "$receipt_canonical" ] || fail "receipt_canonical ausente"
+          secret_file="''${NOSD_NIX_RECEIPT_SECRET_FILE:-''${CREDENTIALS_DIRECTORY:-}/nix-receipt}"
+          artifact=$(${pkgs.python3}/bin/python3 ${verifyReceipt} "$CONFIRM" "$secret_file") \
+            || fail "receipt_mac inválido (HMAC não confere) - switch abortado"
+          [ "$artifact" != "none" ] || fail "recibo sem artifact_digest"
+          if [ "$artifact" != "$verdict_digest" ]; then
+            fail "recibo cobre outro conteúdo (artifact=$artifact verdict_digest=$verdict_digest)"
+          fi
+          log "recibo conferido (HMAC ok, artifact=$artifact)"
+        else
+          log "WARN recibo não exigido (NOSD_NIX_REQUIRE_RECEIPT_MAC=0)"
         fi
         log "fase 2: confirm válido (ts=$cts, verdict=Act, digest ok) - switch"
       fi
 
-      if ${pkgs.coreutils}/bin/timeout 900 nixos-rebuild switch 2>&1 | ${pkgs.coreutils}/bin/tee -a "$LOG_LOCAL"; then
-        log "switch OK"
-      else
+      if ! ${pkgs.coreutils}/bin/timeout 900 nixos-rebuild switch; then
         log "switch FAIL - try: systemctl start nosd-nix-rollback OR nixos-rebuild --rollback"
         rm -f "$REQ" "$CONFIRM"
         exit 1
       fi
+      log "switch OK"
     else
       log "nixos-rebuild absent - staging copied only"
     fi
@@ -173,8 +234,7 @@ let
     set -euo pipefail
     DATA="''${NOSD_DATA_DIR:-${dataDir}}"
     REQ="$DATA/nix-rollback.request"
-    LOG_LOCAL="$DATA/nix-rollback.log"
-    log() { echo "[$(${pkgs.coreutils}/bin/date -Is 2>/dev/null || ${pkgs.coreutils}/bin/date)] $*" | ${pkgs.coreutils}/bin/tee -a "$LOG_LOCAL"; }
+    log() { printf 'nosd-nix-ring-rollback[%s]: %s\n' "$$" "$*"; }
 
     [ -f "$REQ" ] || exit 0
     if [ "''${NOSD_NIX_RING:-0}" != "1" ]; then
@@ -185,13 +245,12 @@ let
 
     log "rollback requested"
     if command -v nixos-rebuild >/dev/null 2>&1; then
-      if ${pkgs.coreutils}/bin/timeout 600 nixos-rebuild --rollback 2>&1 | ${pkgs.coreutils}/bin/tee -a "$LOG_LOCAL"; then
-        log "rollback OK"
-      else
+      if ! ${pkgs.coreutils}/bin/timeout 600 nixos-rebuild --rollback; then
         log "rollback FAIL"
         rm -f "$REQ"
         exit 1
       fi
+      log "rollback OK"
     else
       log "nixos-rebuild absent"
       rm -f "$REQ"
@@ -227,36 +286,61 @@ in
       description = "Arma o ring (S-06). Exporta NOSD_NIX_RING=1 para helpers e daemon.";
     };
 
-    autoSwitch = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Auto-switch (legado/lab). Padrão fail-closed: false.";
-    };
-
-    requireHitlConfirm = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Exige HITL/confirm antes de apply/switch.";
-    };
-
     buildVmFirst = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Roda nixos-rebuild build-vm antes de test/switch; aborta em falha.";
+      description = "Roda nixos-rebuild build-vm antes de build/switch; aborta em falha.";
     };
 
     twoPhase = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Fase 1 test (boot default intacta) + Fase 2 switch só com nix-confirm.request válido + recibo AETHER.";
+      description = "Fase 1 build (sem ativação) + Fase 2 switch só com nix-confirm.request válido + recibo AETHER.";
+    };
+
+    requireReceiptMac = lib.mkOption {
+      type = lib.types.nullOr lib.types.bool;
+      default = null;
+      description = ''
+        Exige `receipt_mac` verificado no helper root. `null` (default) liga
+        quando `armRing && twoPhase`; `false` só é aceitável em laboratório e
+        emite WARN no journal.
+      '';
+    };
+
+    receiptSecretFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Arquivo root-only com o segredo HMAC do recibo (o mesmo
+        `AETHER_HITL_TOKEN` da borda). Vai para a unit via LoadCredential e
+        aparece em `$CREDENTIALS_DIRECTORY/nix-receipt`. Sem ele, anel armado
+        com two-phase recusa a Fase 2 (fail-closed, nunca degrada em silêncio).
+      '';
     };
   };
 
   config = lib.mkIf cfg.enable {
+    # A2.5e: o diretório do anel é declarado por alguém — antes o produtor
+    # fazia `mkdir` em /var/lib (root:root 0755) e estourava PermissionError.
+    # Grupo do anel (idempotente: convive com definição de gid pelo host).
+    users.groups.nosd = { };
+
+    systemd.tmpfiles.rules = [
+      # 0770: o produtor (gate) roda como usuário no grupo nosd e precisa
+      # criar staging/request files; root também escreve. Nunca world-writable.
+      "d ${cfg.stateDir} 0770 root nosd -"
+    ];
+
     systemd.paths.nosd-nix-apply = {
       wantedBy = [ "multi-user.target" ];
       pathConfig = {
-        PathExists = "${cfg.stateDir}/nix-apply.request";
+        # A Fase 2 é disparada pela escrita do nix-confirm.request; sem
+        # observá-lo o switch nunca acordava (só `systemctl start` manual).
+        PathExists = [
+          "${cfg.stateDir}/nix-apply.request"
+          "${cfg.stateDir}/nix-confirm.request"
+        ];
         Unit = "nosd-nix-apply.service";
       };
     };
@@ -275,9 +359,16 @@ in
     systemd.services = lib.mkMerge [
       {
         nosd-nix-apply = {
-          description = "Apply nosd staging -> ai-managed.nix (build-vm/test/switch two-phase)";
+          description = "Apply nosd staging -> ai-managed.nix (build/switch two-phase)";
           after = [ "local-fs.target" ];
-          path = [ config.system.build.nixos-rebuild pkgs.nix pkgs.util-linux pkgs.coreutils pkgs.gnugrep ];
+          path = [
+            config.system.build.nixos-rebuild
+            pkgs.nix
+            pkgs.util-linux
+            pkgs.coreutils
+            pkgs.gnugrep
+            pkgs.python3
+          ];
           environment = {
             NOSD_DATA_DIR = cfg.stateDir;
             NOSD_AI_MANAGED_PATH = cfg.managedFile;
@@ -285,11 +376,19 @@ in
             NOSD_NIX_RING = "1";
           } // lib.optionalAttrs cfg.twoPhase {
             NOSD_NIX_TWO_PHASE = "1";
+          } // lib.optionalAttrs requireReceiptMac {
+            NOSD_NIX_REQUIRE_RECEIPT_MAC = "1";
           };
+          # Um oneshot que sai 0 sem processar (lock) fazia a path unit
+          # re-disparar em loop até start-limit; o flock agora espera e o
+          # rate limit de start não derruba a unit numa rajada legítima.
+          unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
             Type = "oneshot";
             ExecStart = "${applyScript}";
             Nice = 5;
+          } // lib.optionalAttrs (cfg.receiptSecretFile != null) {
+            LoadCredential = [ "nix-receipt:${cfg.receiptSecretFile}" ];
           };
         };
 
@@ -316,10 +415,9 @@ in
             "NOSD_AI_MANAGED_PATH=${cfg.managedFile}"
             "NOSD_DATA_DIR=${cfg.stateDir}"
           ]
-          ++ lib.optional cfg.autoSwitch "NOSD_NIX_AUTO_SWITCH=1"
-          ++ lib.optional cfg.requireHitlConfirm "NOSD_NIX_REQUIRE_HITL=1"
           ++ lib.optional cfg.armRing "NOSD_NIX_RING=1"
           ++ lib.optional cfg.twoPhase "NOSD_NIX_TWO_PHASE=1"
+          ++ lib.optional requireReceiptMac "NOSD_NIX_REQUIRE_RECEIPT_MAC=1"
         );
       })
     ];

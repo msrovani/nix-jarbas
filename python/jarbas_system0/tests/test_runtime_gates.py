@@ -28,6 +28,7 @@ from jarbas_system0.system0 import (  # noqa: E402
 )
 from jarbas_system0.system0_gates import (  # noqa: E402
     MODE_ENFORCE,
+    MODE_OFF,
     MODE_SHADOW,
     THROTTLE_MAX_TOKENS,
     TIER_IRREVERSIBLE,
@@ -300,6 +301,49 @@ class VerdictGateTests(unittest.TestCase):
         decision = gate.check_tool("file_write")
         self.assertTrue(decision.allowed)
         self.assertFalse(decision.enforced)
+
+
+class GateFailClosedTests(unittest.TestCase):
+    """V-10/A2.3d: gate fechado e política local antes da rede."""
+
+    def setUp(self) -> None:
+        self.frames = Frames()
+        self.frames.publish(_s0(), _state())
+
+    def tearDown(self) -> None:
+        self.frames.close()
+
+    def test_enforce_sem_cliente_nega_reversivel(self) -> None:
+        gate = System0Gate(reader=self.frames.reader(), mode=MODE_ENFORCE)
+        decision = gate.check_tool("file_write")
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason, "verdict_client_missing")
+
+    def test_politica_local_nega_antes_da_rede(self) -> None:
+        client = FakeVerdictClient("Act")
+        gate = System0Gate(
+            reader=self.frames.reader(), mode=MODE_ENFORCE, verdict_client=client
+        )
+        view = self.frames.view(_s0(), _state(identity=0.2))
+        decision = gate.check_tool("file_write", view=view)
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason, "identity_alert")
+        self.assertEqual(client.calls, 0, "negação local não paga HTTP")
+
+    def test_act_sem_effect_allowed_nao_libera(self) -> None:
+        view = self.frames.view(_s0(), _state())
+        decision = evaluate_tool(
+            "file_write", view, verdict={"verdict": "Act"}, verdict_required=True
+        )
+        self.assertFalse(decision.allowed)
+        self.assertEqual(decision.reason, "verdict_untrusted")
+
+    def test_modo_off_nao_aplica_politica(self) -> None:
+        gate = System0Gate(reader=self.frames.reader(), mode=MODE_OFF)
+        admission = gate.check_inference()
+        self.assertTrue(admission.allowed)
+        self.assertEqual(admission.mode, "off")
+        self.assertTrue(gate.check_tool("file_write").allowed)
 
 
 # ---------------------------------------------------------------- inferência

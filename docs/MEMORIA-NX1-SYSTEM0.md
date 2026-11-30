@@ -58,18 +58,30 @@ read-only) para dentro do `nix-jarbas`. Commit `2378bc6`.
   **não** cria o attrset `nosd` quando `cond` é falso — por isso é seguro
   tocar o serviço do daemon só se `config.services ? nosd`.
 - Paridade com o original importa mais que elegância: os defaults do NiX-AIOS
-  (`armRing=false`, `autoSwitch=false`, `requireHitlConfirm=true`,
-  `buildVmFirst=true`, `twoPhase=true`) foram copiados literalmente. "Melhorar"
-  um default de segurança ao portar é como se abre um buraco silencioso.
+  (`armRing=false`, `buildVmFirst=true`, `twoPhase=true`,
+  `requireReceiptMac=null`, `receiptSecretFile=null`) foram copiados
+  literalmente. "Melhorar" um default de segurança ao portar é como se abre um
+  buraco silencioso. `autoSwitch`/`requireHitlConfirm` saíram: não tinham
+  consumidor no helper (o `switch` é sempre Fase 2 pós-veredito, e o HITL é
+  sempre exigido quando `twoPhase`).
 
 ## Gate AETHER como barreira
 
-- O ponto de inserção é **entre** `nixos-rebuild test` e `nixos-rebuild switch`
-  — não antes de `test`, não depois de `switch`. Antes não há o que certificar
-  (o staged ainda não virou config ativa); depois é tarde.
+- O ponto de inserção é **entre** a Fase 1 (`nixos-rebuild build`, sem
+  ativação) e o `nixos-rebuild switch` — não antes do `build`, não depois do
+  `switch`. Antes não há o que certificar (o staged ainda não virou derivação);
+  depois é tarde. A Fase 1 usava `test`, que roda os `activationScripts` de uma
+  configuração ainda não aprovada — trocado por `build` (V-01).
 - `effect_allowed` só é `true` com `verdict == "Act"` no AETHER (`f1cc5cf`);
   logo o predicado correto é `http==200 and verdict=="Act" and effect_allowed
   is True` — checar só HTTP 200 aceitaria `Abstain` com `effect_allowed:false`.
+- Desde `aether` `48eb123` o `Act` vem assinado (`receipt_mac`, HMAC-SHA256
+  sobre `aether.receipt/1|<tick>|<posture>|<cert_digest>|<artifact|none>|<verdict>|<effect_allowed>`).
+  O gate recomputa com `AETHER_RECEIPT_SECRET` → `AETHER_HITL_TOKEN` → token do
+  pedido (só quando recibo é exigido) e recusa recibo ausente/divergente
+  (`invalid_or_missing_receipt_mac`) **antes** de escrever o confirm. Comparar
+  por `hmac.compare_digest`, nunca `==`, e não inventar `none`/tick — campo
+  ausente invalida o canônico.
 - Fail-closed tem dois lugares independentes: o gate (não escreve
   `nix-confirm.request`) e o helper (não faz `switch` sem recibo + TTL). Testar
   só o gate deixaria o buraco se alguém escrevesse o arquivo à mão.

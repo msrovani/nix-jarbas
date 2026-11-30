@@ -1,12 +1,13 @@
 """Gates de runtime — o ``System0View`` governando efeitos, inferência e proatividade.
 
-O leitor em :mod:`openjarvis.system0` só *observa* os frames do
+O leitor em :mod:`jarbas_system0.system0` só *observa* os frames do
 ``aether-governor``. Este módulo é a camada que **decide** com eles, em três
 pontos de controle do OpenJarvis:
 
 * **Ferramentas/skills** (:class:`ToolTier` + :func:`evaluate_tool`) —
   leitura liberada sob ``DeepFocus``/``HighThermalLoad``; efeito reversível
-  exige postura saudável e admissão ``allow``/``throttle``; efeito
+  exige postura saudável, admissão ``allow``/``throttle`` e, em ``enforce``,
+  veredito AETHER confiável (``Act`` + ``effect_allowed is True``). Efeito
   irreversível nunca roda sozinho (fica em HITL). Postura ``IdentityAlert``
   ou ``DegradedLocked`` bloqueia até leitura.
 * **Inferência** (:func:`evaluate_inference`) — ``allow`` nominal,
@@ -15,22 +16,19 @@ pontos de controle do OpenJarvis:
 * **Proatividade** (:func:`should_suppress_notifications`) — ``DeepFocus``
   ou alerta crítico retém notificações não urgentes numa fila diferida.
 
-Duas regras herdadas do motor:
+Regras:
 
 1. **Fail-closed.** Sem S0 assinado não há permissão de efeito; frame
    ausente/corrompido vira ``quarantine``, nunca "saudável por omissão".
-2. **Modo explícito.** ``OPENJARVIS_SYSTEM0_MODE`` escolhe ``off`` (sem
-   leitura), ``shadow`` (padrão: registra a decisão, não bloqueia) ou
-   ``enforce`` (bloqueia de verdade). Isso mantém o OpenJarvis autônomo
-   funcionando quando o AETHER não está no ar, sem que o gate vire fachada.
-
-O cliente de veredito fala ``POST /v1/aether/verdict`` com ``urllib`` da
-stdlib — nenhuma dependência nova.
+2. **Política local antes da rede.** Uma negação local (postura, identidade,
+   admissão, tier) nunca paga HTTP: só tool elegível e liberada localmente
+   consulta o AETHER. ``MODE_OFF`` não lê frames nem chama a borda.
+3. **Veredito não é decorativo.** Em ``enforce``, tier reversível sem cliente
+   de veredito é negado; veredito sem ``effect_allowed is True`` é recusado.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import time
@@ -39,6 +37,7 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .nix_ring_gate import fetch_aether_verdict, receipt_secret_from_env
 from .system0 import System0Reader, System0View
 
 logger = logging.getLogger(__name__)
@@ -193,6 +192,19 @@ def _deny(tier: str, reason: str, **kwargs: Any) -> ToolDecision:
     return ToolDecision(allowed=False, tier=tier, reason=reason, **kwargs)
 
 
+def verdict_ok(verdict: dict[str, Any] | None) -> bool:
+    """Contrato de confiança: ``Act`` **e** ``effect_allowed is True``.
+
+    ``bool("false")`` é ``True``: aceitar coerção transformava string em
+    autorização. O tipo é conferido, não convertido.
+    """
+    return (
+        isinstance(verdict, dict)
+        and verdict.get("verdict") == "Act"
+        and verdict.get("effect_allowed") is True
+    )
+
+
 def evaluate_tool(
     tool_name: str,
     view: System0View,
@@ -204,7 +216,8 @@ def evaluate_tool(
     """Política pura (sem modo): o que o AETHER assinado permite para a tool.
 
     ``verdict`` é a resposta de ``POST /v1/aether/verdict`` já coletada; só
-    conta quando a tool é ``reversible`` e ``== "Act"``.
+    conta quando a tool é ``reversible`` e o contrato de confiança vale
+    (:func:`verdict_ok`).
     """
     tier = classify_tier(tool_name, declared_tier)
     if view.posture is None:
@@ -234,13 +247,11 @@ def evaluate_tool(
     if verdict is None:
         if verdict_required:
             return _deny(tier, "verdict_missing")
-    else:
-        verdict_name = str(verdict.get("verdict", ""))
-        if verdict_name != "Act":
-            return _deny(tier, "verdict_not_act", verdict=verdict_name)
-    return ToolDecision(
-        True, tier, "ok", verdict=None if verdict is None else str(verdict.get("verdict"))
-    )
+    elif not verdict_ok(verdict):
+        name = verdict.get("verdict") if isinstance(verdict, dict) else None
+        reason = "verdict_not_act" if name not in (None, "Act") else "verdict_untrusted"
+        return _deny(tier, reason, verdict=str(name) if name is not None else None)
+    return ToolDecision(True, tier, "ok", verdict="Act" if verdict else None)
 
 
 def evaluate_inference(view: System0View) -> InferenceAdmission:
@@ -281,14 +292,27 @@ def should_suppress_notifications(view: System0View, priority: str = "normal") -
 
 
 class AetherVerdictClient:
-    """Cliente mínimo de ``POST /v1/aether/verdict`` (stdlib, sem deps)."""
+    """Cliente de ``POST /v1/aether/verdict`` — delega ao gate (regra única).
+
+    Antes este cliente tinha a própria regra de confiança (sem HITL, sem eco,
+    sem MAC), diferente de :func:`jarbas_system0.nix_ring_gate.fetch_aether_verdict`.
+    Agora ele só monta os argumentos e devolve o JSON cru quando a borda
+    respondeu algo parseável; quem decide é :func:`evaluate_tool`.
+    """
 
     _DEFAULT_URL = "http://127.0.0.1:8100"
 
-    def __init__(self, base_url: str | None = None, *, timeout: float = 1.5) -> None:
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        timeout: float = 1.5,
+        hitl_token: str | None = None,
+    ) -> None:
         url = base_url or os.environ.get("OPENJARVIS_AETHER_URL", "").strip()
         self.base_url = (url or self._DEFAULT_URL).rstrip("/")
         self.timeout = timeout
+        self.hitl_token = hitl_token
 
     def verdict(
         self,
@@ -297,32 +321,27 @@ class AetherVerdictClient:
         effect: str = "reversible",
         authority: int = 0,
         cert_digest: str | None = None,
+        artifact_digest: str | None = None,
         violations: int = 0,
         degraded: bool = False,
     ) -> dict[str, Any] | None:
         """Veredito do AETHER ou ``None`` (indisponível/erro) — nunca levanta."""
-        payload = {
-            "kind": kind,
-            "effect": effect,
-            "authority": int(authority),
-            "violations": int(violations),
-            "degraded": bool(degraded),
-        }
-        if cert_digest:
-            payload["cert_digest"] = cert_digest
-        request = urllib.request.Request(
-            f"{self.base_url}/v1/aether/verdict",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        token = (self.hitl_token or os.environ.get("AETHER_HITL_TOKEN", "")).strip()
+        secret = receipt_secret_from_env(hitl_token=token, required=bool(token))
+        result = fetch_aether_verdict(
+            base_url=self.base_url,
+            hitl_token=token,
+            cert_digest=cert_digest,
+            artifact_digest=artifact_digest,
+            authority=authority,
+            effect=effect,
+            kind=kind,
+            violations=violations,
+            require_echo=bool(cert_digest),
+            receipt_secret=secret,
+            timeout_s=self.timeout,
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                data = json.loads(response.read())
-        except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
-            logger.debug("system0: veredito indisponível (%s)", exc)
-            return None
-        return data if isinstance(data, dict) else None
+        return result.raw if isinstance(result.raw, dict) else None
 
 
 # ---------------------------------------------------------------- gate
@@ -335,7 +354,8 @@ class System0Gate:
     reader: System0Reader = field(default_factory=System0Reader)
     mode: str = MODE_SHADOW
     verdict_client: Any = None
-    require_verdict: bool = False
+    #: ``None`` = derivado do modo (``enforce`` exige veredito).
+    require_verdict: bool | None = None
     view_ttl_s: float = VIEW_TTL_S
     _cached: System0View | None = field(default=None, init=False, repr=False)
     _cached_at: float = field(default=0.0, init=False, repr=False)
@@ -343,6 +363,11 @@ class System0Gate:
 
     def __post_init__(self) -> None:
         self.mode = _normalize_mode(self.mode)
+        if self.require_verdict is None:
+            # Default alinhado ao risco: enforce exige veredito; shadow só
+            # registra. Quem chamar com ``require_verdict=False`` em enforce
+            # assume explicitamente a ausência de evidência.
+            self.require_verdict = self.mode == MODE_ENFORCE
 
     # ── view ────────────────────────────────────────────────────────────────
 
@@ -375,8 +400,12 @@ class System0Gate:
         if self.mode == MODE_OFF:
             return ToolDecision(True, tier, "mode_off", enforced=False)
         view = view if view is not None else self.view()
-        verdict = None
-        if tier == TIER_REVERSIBLE and self.verdict_client is not None:
+
+        # 1) Política local primeiro: negação local nunca paga HTTP.
+        local = evaluate_tool(tool_name, view, declared_tier=tier, verdict=None)
+        if not local.allowed:
+            decision = local
+        elif tier == TIER_REVERSIBLE and self.verdict_client is not None:
             # Evidência = o certificado que o próprio AETHER assinou no S0;
             # autoridade do sujeito é a da borda tether (120), nunca 255.
             verdict = self.verdict_client.verdict(
@@ -385,13 +414,19 @@ class System0Gate:
                 authority=120,
                 cert_digest=view.cert_digest,
             )
-        decision = evaluate_tool(
-            tool_name,
-            view,
-            declared_tier=tier,
-            verdict=verdict,
-            verdict_required=self.require_verdict,
-        )
+            decision = evaluate_tool(
+                tool_name,
+                view,
+                declared_tier=tier,
+                verdict=verdict,
+                verdict_required=bool(self.require_verdict),
+            )
+        elif tier == TIER_REVERSIBLE and self.require_verdict and self.mode == MODE_ENFORCE:
+            # V-10: em enforce, efeito reversível sem evidência não passa.
+            decision = _deny(tier, "verdict_client_missing")
+        else:
+            decision = local
+
         if decision.allowed:
             return replace(decision, enforced=self.mode == MODE_ENFORCE)
         if self.mode == MODE_SHADOW:
@@ -413,11 +448,12 @@ class System0Gate:
     # ── inferência ──────────────────────────────────────────────────────────
 
     def check_inference(self, *, view: System0View | None = None) -> InferenceAdmission:
+        if self.mode == MODE_OFF:
+            # Sem leitura de frames num modo que por definição não aplica
+            # política (A2.3e): nada de I/O no caminho de inferência.
+            return InferenceAdmission(True, "off", None, "mode_off", None, enforced=False)
         view = view if view is not None else self.view()
         admission = evaluate_inference(view)
-        if self.mode == MODE_OFF:
-            return replace(admission, allowed=True, max_tokens_cap=None,
-                           enforced=False)
         if admission.allowed or self.mode == MODE_ENFORCE:
             return replace(admission, enforced=self.mode == MODE_ENFORCE)
         logger.info(
@@ -503,4 +539,5 @@ __all__ = [
     "mode_from_env",
     "reset_default_gate",
     "should_suppress_notifications",
+    "verdict_ok",
 ]
