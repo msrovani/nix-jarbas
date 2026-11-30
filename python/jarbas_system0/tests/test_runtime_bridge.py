@@ -172,6 +172,30 @@ class RuntimeBridgeTests(unittest.TestCase):
         self.assertEqual([e["content"] for e in released], ["relatório de mercado"])
         self.assertEqual(b.deferred_notifications(), [])
 
+    def test_urgente_em_deepfocus_nao_descarta_fila_no_modo_enforce(self) -> None:
+        b = self.bridge(mode=MODE_ENFORCE)
+        self.publish(flow_regime=1)  # DeepFocus
+        self.assertEqual(b.poll_posture()["posture"], "DeepFocus")
+
+        self.assertTrue(b.notify("relatório de mercado")["deferred"])
+        urgent = b.notify("queda de identidade", priority="urgent")
+        self.assertTrue(urgent["delivered"])
+        # urgente é entregue, mas não é atalho para liberar o que está retido
+        self.assertEqual(urgent["released"], [])
+        self.assertEqual(
+            [e["content"] for e in b.deferred_notifications()], ["relatório de mercado"]
+        )
+
+        # já em Normal, o próximo notify libera a fila em enforce
+        self.publish(flow_regime=0)
+        b.s0_gate.reset()
+        after = b.notify("tudo certo")
+        self.assertTrue(after["delivered"])
+        self.assertEqual(
+            [e["content"] for e in after["released"]], ["relatório de mercado"]
+        )
+        self.assertEqual(b.deferred_notifications(), [])
+
     def test_identity_alert_retem_e_bloqueia_efeito(self) -> None:
         b = self.bridge(mode=MODE_ENFORCE)
         self.publish(identity=0.1)

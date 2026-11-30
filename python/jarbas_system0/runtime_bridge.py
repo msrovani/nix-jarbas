@@ -230,17 +230,27 @@ class JarbasRuntimeBridge:
     # ── proatividade ───────────────────────────────────────────────────────
 
     def notify(self, content: str, *, priority: str = "normal") -> dict[str, Any]:
-        """Entrega ou retém a notificação conforme a postura (urgente passa)."""
+        """Entrega ou retém a notificação conforme a postura (urgente passa).
+
+        Notificação urgente **não** libera a fila: a fila só sai quando a
+        postura deixa de suprimir ``normal`` (``maybe_flush``). Antes disto,
+        um ``urgent`` em ``DeepFocus`` em modo ``enforce`` esvaziava a fila e
+        descartava as notificações retidas.
+        """
         view = self.view()
         if not should_suppress_notifications(view, priority):
-            if self.mode == MODE_ENFORCE:
-                self.flush_notifications()
+            released: list[dict[str, Any]] = []
+            if self.mode == MODE_ENFORCE and not should_suppress_notifications(
+                view, "normal"
+            ):
+                released = self.flush_notifications()
             return {
                 "delivered": True,
                 "deferred": False,
                 "posture": view.posture,
                 "content": content,
                 "priority": priority,
+                "released": released,
             }
         entry = {
             "priority": priority,
