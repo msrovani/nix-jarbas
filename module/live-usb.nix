@@ -15,12 +15,10 @@ let
   f7ProfileScript = pkgs.writeShellScriptBin "jarbas-f7-profile"
     (lib.readFile ./f7-profile.sh);
 
-  # W3: persona + decoding do organismo. Sem isto o console rodava nos
-  # defaults (~jarbas/.openjarvis inexistente): system prompt em inglês,
-  # temperature 0.7 e nenhuma persona — e o modelo pequeno emendava a
-  # resposta anterior com a nova.
-  jarbasConfig = ./cortex/config.toml;
-  jarbasSoul = ./cortex/SOUL.md;
+  # W3: persona + decoding do organismo vêm de module/cortex/* e são semeados
+  # pelo jarbas-firstboot (services.jarbasFirstboot.seedConfig/seedSoul no
+  # flake). Sem isso o console rodava nos defaults (~jarbas/.openjarvis
+  # inexistente): system prompt em inglês, temperature 0.7, sem persona.
 
   # W2-12: o shell do usuário do live É o chat do Jarbas (boot → prompt).
   # O modelo vem de /var/lib/jarbas/model (gravado pelo model-fit do
@@ -38,6 +36,13 @@ let
 
   # Baixa o modelo com retry (a rede do live pode demorar a subir).
   pullModelScript = pkgs.writeShellScript "jarbas-pull-model" ''
+    # Modelos não são persistidos (decisão de tamanho no plano), então o
+    # pull roda a cada boot de live. Se o model-fit já deixou o modelo no
+    # catálogo do ollama, não baixa de novo.
+    if ${pkgs.ollama}/bin/ollama list 2>/dev/null | grep -q "qwen3:0.6b"; then
+      echo "[pull] qwen3:0.6b já presente no catálogo local"
+      exit 0
+    fi
     for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
       echo "[pull] tentativa $i — ollama pull qwen3:0.6b"
       if ${pkgs.ollama}/bin/ollama pull qwen3:0.6b; then

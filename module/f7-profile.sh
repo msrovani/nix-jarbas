@@ -24,6 +24,7 @@ marker="$marker_dir/f7-profile.done"
 profile_file="/var/lib/jarbas/f7-ollama-profile"
 profile_marker="$marker_dir/nixos.profile.applied"
 profile_record="${state_dir}/nixos/profile"
+rebuild_status_file="${state_dir}/nixos/rebuild-status"
 
 # Gate configurável (sem caminhos hardcoded): variáveis de ambiente lidas da
 # unit systemd (module/live-usb.nix) ou exportadas no primeiro boot.
@@ -116,14 +117,17 @@ PY
 
 # Reverte para o perfil CPU: grava o estado e pede um rebuild com o override
 # explícito consumido por module/live-usb.nix (JARBAS_OLLAMA_PROFILE=cpu).
+# Falha do rollback não aborta o boot: o ISO já vem em cpu, então o estado
+# correto é justamente "cpu" — só registramos o motivo no rebuild-status.
 degrade_to_cpu() {
   echo "[f7] degradando para cpu (ollama-cpu) — gate tok/s reprovado" >&2
+  rebuild_status="cpu-fallback"
   mkdir -p "$(dirname "$profile_file")"
   printf '%s\n' cpu > "$profile_file"
   if JARBAS_OLLAMA_PROFILE=cpu nixos-rebuild switch; then
     echo "[f7] rollback CPU aplicado via nixos-rebuild"
   else
-    echo "[f7] rollback CPU FALHOU — perfil marcado cpu; retry no próximo boot" >&2
+    echo "[f7] rollback CPU FALHOU — perfil marcado cpu (default do ISO); retry no próximo boot" >&2
   fi
 }
 
@@ -138,26 +142,35 @@ else
 fi
 echo "[f7] detectado: $detected"
 
+rebuild_status="skipped"
 case "$detected" in
   cuda|rocm)
     echo "[f7] aplicando perfil GPU via nixos-rebuild"
     # O override é lido por module/live-usb.nix na avaliação do rebuild.
-    if ! JARBAS_OLLAMA_PROFILE="$detected" nixos-rebuild switch; then
-      echo "[f7] nixos-rebuild FALHOU —Marker NÃO gravado (retry no próximo boot)" >&2
-      exit 1
+    if JARBAS_OLLAMA_PROFILE="$detected" nixos-rebuild switch; then
+      rebuild_status="ok"
+    else
+      # Raiz squashfs do live (ou store volátil): o switch não é possível.
+      # Não aborta o boot — o ISO já sobe em ollama-cpu; o organismo continua
+      # utilizável e o motivo fica registrado em nixos/rebuild-status.
+      echo "[f7] nixos-rebuild FALHOU (raiz imutável?) — seguindo em cpu" >&2
+      rebuild_status="failed"
+      detected="cpu"
     fi
 
-    # W2-11: gate numérico — aceita GPU somente acima do limiar.
-    toks=""
-    if ! toks="$(measure_toks)"; then
-      degrade_to_cpu
-      detected="cpu"
-    elif awk -v t="$toks" -v th="$threshold" 'BEGIN { exit !(t > th) }'; then
-      echo "[f7] gate tok/s OK: $toks > $threshold — perfil $detected aceito"
-    else
-      echo "[f7] gate tok/s REPROVADO: $toks <= $threshold" >&2
-      degrade_to_cpu
-      detected="cpu"
+    if [[ "$rebuild_status" == ok ]]; then
+      # W2-11: gate numérico — aceita GPU somente acima do limiar.
+      toks=""
+      if ! toks="$(measure_toks)"; then
+        degrade_to_cpu
+        detected="cpu"
+      elif awk -v t="$toks" -v th="$threshold" 'BEGIN { exit !(t > th) }'; then
+        echo "[f7] gate tok/s OK: $toks > $threshold — perfil $detected aceito"
+      else
+        echo "[f7] gate tok/s REPROVADO: $toks <= $threshold" >&2
+        degrade_to_cpu
+        detected="cpu"
+      fi
     fi
     ;;
   cpu)
@@ -182,6 +195,7 @@ fi
 
 mkdir -p "$(dirname "$profile_record")" 2>/dev/null || true
 printf '%s\n' "$detected" > "$profile_record" 2>/dev/null || true
+printf '%s\n' "$rebuild_status" > "$rebuild_status_file" 2>/dev/null || true
 touch "$profile_marker" 2>/dev/null || true
 touch "$marker"
 echo "[f7] perfil do organismo marcado: $detected"

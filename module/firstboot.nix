@@ -34,6 +34,9 @@ SH
     ls -l "$persist/jarbas/markers" 2>/dev/null || echo "(sem markers)"
     echo "--- hw signature ---"
     cat "$persist/jarbas/hw-signature.json" 2>/dev/null || echo "(ausente)"
+    echo "--- perfil do organismo ---"
+    printf 'perfil:  %s\n' "$(cat "$persist/jarbas/nixos/profile" 2>/dev/null || echo '(não aplicado)')"
+    printf 'rebuild: %s\n' "$(cat "$persist/jarbas/nixos/rebuild-status" 2>/dev/null || echo '(sem registro)')"
   '';
 
   # persistRoot: caminho efetivo do volume persistente.
@@ -271,6 +274,12 @@ in
           "jarvis-pull-model.service"
           "jarvis-backend.service"
           "jarvis-frontend.service"
+        ]
+        # O Wi-Fi restaurado precisa existir antes do NetworkManager subir;
+        # o bind-mount do OPENJARVIS_HOME precisa existir antes do ollama.
+        ++ [
+          "NetworkManager.service"
+          "ollama.service"
         ];
         wants = [ "local-fs.target" ];
         path = [ pkgs.util-linux ];
