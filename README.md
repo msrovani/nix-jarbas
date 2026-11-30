@@ -30,7 +30,7 @@ JARBAS/
 │   └── services.nix         # jarvis-backend + jarvis-frontend (systemd, hardened)
 ├── OpenJarvis/              # clone do upstream (ignorado pelo git — patches no PLANO §10)
 ├── nix/modules/            # NX.1 two-phase (request files + gate AETHER) — opt-in, off por default
-├── python/jarbas_system0/  # system0 (S0/gates) + nix_ring_gate — stdlib puro, 46 testes
+├── python/jarbas_system0/  # system0 (S0/gates) + nix_ring_gate + runtime_bridge — 64 testes
 ├── .envrc                   # use nix (direnv)
 └── scripts/                 # f0-*/f1-* (automação das fases)
 ```
@@ -72,6 +72,12 @@ Fluxo `G3.2`: `staging` → `nix-apply.request` → `build-vm` → `nixos-rebuil
 (TTL 600 s) → `nixos-rebuild switch`. Nada disso roda sem `armRing = true`.
 
 Desenho e matriz fail-closed: `docs/NX1-TWO-PHASE-AETHER.md`.
+
+Ponte viva (postura em tempo real, retenção em `DeepFocus` e cards HITL
+`propose → approve → confirm`): `python/jarbas_system0/runtime_bridge.py` +
+subcomandos `status`/`watch`/`nix-propose`/`nix-approve`/`nix-reject` de
+`scripts/jarbas_socket_bridge.py` — desenho e evidência em
+`docs/RUNTIME-BRIDGE.md`.
 
 ## Decisões-chave (detalhes no plano)
 

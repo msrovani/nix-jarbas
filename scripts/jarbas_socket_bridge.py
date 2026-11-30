@@ -49,11 +49,19 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
+
+# O pacote vive em ``python/``; este script em ``scripts/``. Sem instalação,
+# o bootstrap abaixo é o que torna a ponte executável de qualquer cwd.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "python"))
 
 # ---------------------------------------------------------------- constantes
 
@@ -846,15 +854,104 @@ def _print_json(value: Any) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False, sort_keys=True))
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    # Windows: o console pode estar em cp1252 e a saída do self-test usa
-    # ASCII; ainda assim, força UTF-8 para não quebrar em dados do servidor.
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(encoding="utf-8", errors="replace")
+def _bridge_from_args(args: argparse.Namespace):
+    """Constrói a ponte viva (gate NX.1 + leitor S0) a partir do CLI."""
+    from jarbas_system0.nix_ring_gate import NixRingGate
+    from jarbas_system0.runtime_bridge import JarbasRuntimeBridge
+    from jarbas_system0.system0 import System0Reader
+
+    gate = NixRingGate(
+        data_dir=args.data_dir,
+        managed_path=args.managed,
+        aether_url=args.url,
+    )
+    reader = System0Reader(s0_path=args.s0, state_path=args.state)
+    return JarbasRuntimeBridge(
+        gate=gate,
+        reader=reader,
+        mode=args.mode,
+        cards_path=args.cards,
+    )
+
+
+def _run_bridge_command(args: argparse.Namespace) -> int:
+    """Subcomandos vivos: watch/status, nix-propose, nix-approve, nix-reject."""
+    from jarbas_system0.runtime_bridge import BridgeError
+
+    bridge = _bridge_from_args(args)
+    command = args.cmd
+
+    if command in ("status", "watch"):
+        rounds = 1 if command == "status" else int(args.count)
+        interval = 0.0 if command == "status" else max(0.0, float(args.interval))
+        remaining = rounds
+        try:
+            while True:
+                _print_json(bridge.status())
+                remaining -= 1
+                if remaining == 0:
+                    return 0
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    if command == "nix-propose":
+        try:
+            nix_text = Path(args.file).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"erro: não li {args.file}: {exc}", file=sys.stderr)
+            return 2
+        result = bridge.propose_nix_patch(
+            nix_text, args.reason or "", arm_ring=args.arm_ring
+        )
+        _print_json(result)
+        return 0 if result.get("ok") else 2
+
+    if command == "nix-approve":
+        token = args.hitl_token or os.environ.get("AETHER_HITL_TOKEN") or ""
+        try:
+            result = bridge.approve_hitl_card(args.card, token)
+        except BridgeError as exc:
+            print(f"erro: {exc}", file=sys.stderr)
+            return 2
+        _print_json(result)
+        return 0 if result.get("ok") else 2
+
+    if command == "nix-reject":
+        try:
+            result = bridge.reject_hitl_card(args.card, rollback=not args.no_rollback)
+        except BridgeError as exc:
+            print(f"erro: {exc}", file=sys.stderr)
+            return 2
+        _print_json(result)
+        return 0 if result.get("ok") else 2
+
+    print(f"erro: subcomando desconhecido {command!r}", file=sys.stderr)
+    return 2
+
+
+def _bridge_parent_parser() -> argparse.ArgumentParser:
+    """Opções compartilhadas pelos subcomandos vivos (aceitas depois do verbo)."""
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument("--data-dir", default=None, help="diretório do nosd (request files)")
+    parent.add_argument("--managed", default=None, help="caminho do ai-managed.nix")
+    parent.add_argument("--cards", default=None, help="arquivo dos cards HITL")
+    parent.add_argument("--url", default=None, help="base da borda AETHER")
+    parent.add_argument("--s0", default=None, help="caminho do S0 (default: shared_dir)")
+    parent.add_argument("--state", default=None, help="caminho do frame de 32 B")
+    parent.add_argument("--hitl-token-env", default=None, help=argparse.SUPPRESS)
+    parent.add_argument(
+        "--mode",
+        default=None,
+        choices=("off", "shadow", "enforce"),
+        help="modo do System0Gate (default: OPENJARVIS_SYSTEM0_MODE ou shadow)",
+    )
+    return parent
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Ponte externa JARBAS ⇄ AETHER (contratos binários + borda HTTP)."
+        description="Ponte externa JARBAS ⇄ AETHER (contratos binários, borda HTTP e NX.1)."
     )
     parser.add_argument("--self-test", action="store_true", help="bateria offline")
     parser.add_argument("--posture", action="store_true", help="postura local (frames)")
@@ -870,7 +967,63 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="falha se algum frame estiver ausente ou inválido",
     )
+
+    commands = parser.add_subparsers(
+        dest="cmd", metavar="{status,watch,nix-propose,nix-approve,nix-reject}"
+    )
+    shared = _bridge_parent_parser()
+
+    status = commands.add_parser(
+        "status", help="postura viva, fila diferida e cards HITL", parents=[shared]
+    )
+
+    watch = commands.add_parser("watch", help="como status, em loop", parents=[shared])
+    watch.add_argument("--interval", type=float, default=2.0, help="segundos entre leituras")
+    watch.add_argument("--count", type=int, default=-1, help="leituras (-1 = infinito)")
+
+    propose = commands.add_parser(
+        "nix-propose", help="Fase 1: staging + card HITL", parents=[shared]
+    )
+    propose.add_argument("--file", required=True, help="arquivo .nix proposto")
+    propose.add_argument("--reason", default="", help="motivo para o humano")
+    propose.add_argument(
+        "--arm-ring",
+        action="store_true",
+        help="grava nix-apply.request (exige anel armado no host)",
+    )
+
+    approve = commands.add_parser(
+        "nix-approve", help="Fase 2: veredito AETHER + confirm", parents=[shared]
+    )
+    approve.add_argument("--card", required=True, help="id do card pendente")
+    approve.add_argument("--hitl-token", default=None, help="segredo HITL (ou AETHER_HITL_TOKEN)")
+
+    reject = commands.add_parser(
+        "nix-reject", help="descarta o card e pede rollback", parents=[shared]
+    )
+    reject.add_argument("--card", required=True, help="id do card pendente")
+    reject.add_argument(
+        "--no-rollback", action="store_true", help="não grava nix-rollback.request"
+    )
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    # Windows: o console pode estar em cp1252 e a saída do self-test usa
+    # ASCII; ainda assim, força UTF-8 para não quebrar em dados do servidor.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+    parser = _build_parser()
     args = parser.parse_args(argv)
+
+    # Subcomandos vivos são aditivos: sem eles, o comportamento legado
+    # (--self-test/--posture/--decide) continua idêntico.
+    args.url = getattr(args, "url", None) or parser.get_default("url")
+    if getattr(args, "cmd", None):
+        return _run_bridge_command(args)
+
     remote = args.url if args.url != parser.get_default("url") else ""
 
     if args.self_test:

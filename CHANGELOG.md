@@ -2,6 +2,32 @@
 
 Organismo completo: NixOS (corpo) + OpenJarvis (córtex) + neural-sgdb (hipocampo) + AETHER (cerebelo).
 
+## Ponte viva — postura + retenção DeepFocus + HITL NX.1 (2026-11-29)
+
+`python/jarbas_system0/runtime_bridge.py` (`JarbasRuntimeBridge`) une
+`System0Reader` + `System0Gate` + `NixRingGate` **sem tocar no `openjarvis`**
+(upstream read-only): postura em tempo real com transição, fila diferida de
+notificações (`DeepFocus`/`IdentityAlert`/`DegradedLocked`) e cards HITL
+persistidos em `<data_dir>/pending-hitl.json` (`card_id`, `cert_digest`,
+`diff_preview`, TTL 600 s, `attempts`).
+
+| Entrega | Evidência |
+|---|---|
+| bridge + CLI (`status`/`watch`/`nix-propose`/`nix-approve`/`nix-reject`) | `scripts/jarbas_socket_bridge.py` — legado `--self-test` continua 10/10 |
+| testes da ponte | `python/jarbas_system0/tests/test_runtime_bridge.py` — **12 testes**; suíte **64 OK** |
+| smoke ao vivo | `aether-governor --headless` + `aether-api 127.0.0.1:18183` com `AETHER_HITL_TOKEN`: `propose` para card; `approve` sem token bloqueado antes da rede; token errado = `HTTP 403/Propose` sem `nix-confirm.request`; token certo = `HTTP 200/Act` + `nix-confirm.request` com `verdict_digest` correto; `reject` = `nix-rollback.request` |
+
+- Fase 2 só grava `nix-confirm.request` com `200 + verdict=="Act" +
+  effect_allowed==true`; `403`/`Propose`/timeout mantêm o card `pending` (o
+  humano pode tentar de novo) e TTL vencido marca `expired` sem escrever nada.
+- `bind_openjarvis_runtime(executor, engine, proactive_agent)` injeta o gate por
+  composição (executor embrulhado antes da tool, proatividade com `notify`
+  diferido) — nenhuma alteração em `OpenJarvis/`.
+- Limite honesto: nenhum `nixos-rebuild` rodou no smoke (request files em
+  diretório temporário, sem `systemd.path` do host); posturas críticas foram
+  exercitadas só com frames sintéticos nos testes.
+- Detalhes: `docs/RUNTIME-BRIDGE.md`.
+
 ## NX.1 two-phase + system0 internalizado (2026-11-29)
 
 Duas entregas no mesmo commit `2378bc6` (13 arquivos novos, +2900 linhas; nenhum arquivo rastreado alterado):
