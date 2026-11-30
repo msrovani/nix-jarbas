@@ -1,6 +1,135 @@
-# JARBAS — Registro de implementação (2026-11-23 → 2026-11-29)
+# JARBAS — Registro de implementação (2026-11-23 → 2026-11-30)
 
 Organismo completo: NixOS (corpo) + OpenJarvis (córtex) + neural-sgdb (hipocampo) + AETHER (cerebelo).
+
+## Auditoria tríade (ondas 1–3) — 2026-11-30
+
+Auditoria completa de 3 personas (sistemas + ofensiva + minimalismo) com 7 áreas,
+bug hunt adversarial e plano de remediação em 3 ondas. **Estado: Onda 1 (12/12) ✅,
+Onda 2 (11/11) ✅, Onda 3 (6/7) ✅.**
+
+### Onda 1 — Segurança/Bloqueadores (12/12)
+
+- **P1-01/12**: auto-aprovação de ferramentas destrutivas em `cli/ask.py:338`
+  removida → HITL (`click.confirm`, default=False). O `server` já tinha sido
+  corrigido; o CLI estava como vetor de prompt-injection→RCE.
+- **P1-02**: `shell_exec` `shell=True`→`shell=False` (`shlex.split` argv);
+  `env_passthrough` com allowlist (rejeita segredos/loaders); `working_dir`
+  `resolve(strict=True)` elimina TOCTOU; decode `utf-8`/`errors="replace"`.
+- **P1-03**: SSRF já hardenado em Rust (`redirect(Policy::none())`, revalida
+  cada `Location`, `SocketAddr` fixado, IP-literal validado).
+- **P1-04**: `cargo audit` **10 vulnerabilidades → 0** (`quinn-proto 0.11.19`,
+  `quinn-udp 0.5.16`, `url 2.5.9`, `anyhow 1.0.105`). `pyo3 0.29.3` OK;
+  `hickory-resolver` não está na árvore.
+- **P1-05**: `fastapi 0.136.3,<0.137` (teto do vllm) + `starlette>=1.0.1`
+  pinado. Upgrade para 0.163.2 bloqueado por `vllm#69489` (aberto).
+- **P1-06**: `litellm==1.109.1` é o patched de GHSA-2rwg-2wh4-7c4f.
+- **P1-07**: `idna 3.20`, `certifi 2026.10.23`, `anyio 4.16` — patched.
+- **P1-08**: CI do clone já usa `uv sync --frozen` + `uv lock --check`.
+- **P1-09**: `@app.on_event`/`@router.on_event` → `lifespan` (`app.state._shutdown_hooks`).
+- **P1-10**: `daemon/gateway.py` implementado (loop de vida, sinais, `wire_channel`).
+- **P1-11**: `StartLimitIntervalSec`/`StartLimitBurst` + backoff nas units.
+
+### Onda 2 — Arquitetura/Concorrência/Hot-Paths (11/11)
+
+- **P2-05**: god-module `agent_manager_routes.py` (~2700 ln) dividido em
+  6 módulos coesos (`managed_agents_admin`, `managed_agent_runtime`,
+  `managed_channels`, `managed_tools`, `managed_schemas`,
+  `agent_manager_security`); gate `_authorize_admin` vira decorador.
+- **P2-06**: `unwrap/expect` de produção Rust **40 → 0** (clippy `--lib`).
+  Todos com `#[allow]` + comentário de invariante ou correção real
+  (`unwrap_or_default`, `expect` com prova, `Lazy` no lugar de recompilação).
+- **P2-10**: SQLite scrub C concluído — os 6 arquivos de estado interno
+  restantes (`agents/manager`, `connectors/store`,
+  `connectors/embedding_store`, `connectors/sync_engine`,
+  `learning/optimize/store`, `learning/spec_search/session_store`)
+  migrados para JSONL-journal. `grep sqlite3` nesses = 0.
+- **P2-11**: `total_cmp()` + `finite_or()` (~30 pontos PyO3) no Rust.
+
+### Onda 3 — Simplificação/Testes/Build (6/7)
+
+- **P3-04**: CI já tem `supply-chain-audit` (cargo-audit + pip-audit
+  report-only) e `security-sast.yml`.
+- **P3-05**: 4 testes de paridade nativa migrados de `pytest.skip`
+  (invisível) para `pytest.xfail` (explícito). 101 passed, 81 xfailed.
+- **P3-06**: cobertura por pacote no CI: security ≥85%, auth ≥70%,
+  config ≥80%, global ≥60%.
+- **P3-02**: `reqwest-ssrf-guard` decidido NÃO adotar (reqwest 0.12
+  blocking vs crate 0.13 async); os 4 requisitos já presentes na impl atual.
+
+### Verificação
+
+- Python: **2574 passed / 11 skipped** (suite server+agents+connectors+learning)
+- Rust: **485 passed / 0 failed** (cargo test --workspace --lib, 17 crates)
+- Rust clippy: **0 warnings** (unwrap/expect em produção --lib)
+- `cargo check --workspace --all-targets`: OK
+
+## Sequência de boot do live USB e do disco instalado (2026-11-30)
+
+Primeiro uso deixa de ser implícito no `f7-profile.sh` e passa a ter uma
+máquina de estados explícita, com estado no próprio USB:
+
+- **`python/jarbas_boot/` (novo, stdlib-only).** `state.py` define
+  `DEGRADED_NO_PERSIST | FIRST_BOOT | RESUME_SAME_HW | RESUME_DIFFERENT_HW`,
+  grava `state.json` de forma transacional (tmp + fsync + rename) e mantém os
+  markers (`provisioned.ok`, `openjarvis.configured`, `hw-signature.json`,
+  `last_boot_ok`). `hw.py` coleta CPU/RAM/DMI/GPU e reduz a uma assinatura
+  SHA-256 estável (sem kernel, MAC, IP, hostname ou relógio). `firstboot.py`
+  é a CLI: restaura/persiste NetworkManager, semeia `config.toml`/`SOUL.md`
+  só quando ausentes, avalia o gate do OpenJarvis e escreve o estado.
+- **`module/firstboot.nix` (novo módulo NixOS, exportado como
+  `nixosModules.jarbas-firstboot`).** Monta a partição `JARBAS_PERSIST` por
+  label em `/persist` (`nofail`, 10 s de timeout), cria o layout
+  `/persist/jarbas/*`, roda `jarbas-firstboot.service` antes do f7/backend e
+  faz bind-mount de `OPENJARVIS_HOME` para `<persist>/jarbas/var-lib` — é o
+  que faz `config.toml`, `SOUL.md` e `model` sobreviverem ao reboot. Inclui
+  `jarbas-wifi` (status/scan/connect sem eco de senha) e o serviço que salva
+  as conexões do NetworkManager com `0600`.
+- **`module/f7-profile.sh` deixa de conflitar.** O marker e o perfil passam a
+  viver no persist (`markers/f7-profile.done`, `nixos/profile`); em
+  `RESUME_SAME_HW` o script reaplica o perfil gravado e sai sem detectar GPU
+  nem refazer o gate tok/s. Em HW diferente o `firstboot` invalida esses
+  markers e o perfil é recalculado — sem apagar dados do usuário.
+- **`module/live-usb.nix`.** As regras `tmpfiles C` de `config.toml`/`SOUL.md`
+  saíram: com `/var/lib/jarbas` vindo do USB, copiar a cada boot sobrescrevia
+  a configuração guardada. A semeadura agora é do `firstboot` e só ocorre
+  quando o arquivo não existe.
+- **Verificação.** `checks.boot-tests` roda a suíte nova no `nix flake check`
+  (15 testes: ramos de decisão, assinatura de HW, gate do OpenJarvis,
+  persistência de Wi-Fi, CLI e modo degradado). `nix eval` de
+  `jarvis-live.config.services.jarbasFirstboot` e do `ExecStart` da unit
+  confirmam a fiação; ISO real, boot em VM e o `nixos-rebuild` do live
+  continuam pendentes de bancada.
+
+## Bancada do anel e feed do HUD (2026-11-30)
+
+Fechamento dos três pontos que o smoke vivo não alcançava:
+
+- **Perfil `jarvis-lab` no `flake.nix`.** `liveSystem.extendModules` habilita
+  `services.jarbasCortexRing` com `armRing = true` e
+  `receiptSecretFile = /run/secrets/aether-hitl-secret`; a ISO de
+  distribuição (`jarvis-live`) continua fail-closed. Antes o serviço
+  `nosd-nix-apply` nem existia na config, então não havia o que extrair.
+- **Helper root exposto e exercitado (`system.build.nosd-nix-apply`).**
+  `nix eval` só devolvia o caminho do `ExecStart` sem instanciar a derivação;
+  o script passou a ser um artefato construível e `scripts/nx1-helper-test.sh`
+  roda o **script real** contra 46 asserções (18 cenários): ring desarmado,
+  staging sem campo/inexistente/symlink/fora de `$DATA/sem parse`, Fase 1
+  (`build-vm` + `build`, nunca `switch`), TTL expirado, `verdict_digest`
+  divergente, `verdict != Act`, recibo ausente/de outro segredo/cobrindo outro
+  conteúdo e o caminho válido com `switch`. `nixos-rebuild` é stub que registra
+  a chamada e `install` é substituído por um stub que registra o argv (o real
+  exige root e o grupo `nosd`); todo o resto roda byte a byte.
+- **`checks.nix-ring-helper`.** A bancada roda no sandbox do `nix flake check`
+  (duas armadilhas resolvidas: `HOME=/homeless-shelter` fazia o
+  `nix-instantiate` tentar criar `/nix/var/nix/profiles`, e não existe
+  `/usr/bin/env` para o shebang dos stubs).
+- **Feed do HUD (`python/jarbas_system0/hud_feed.py`, comando `hud`).**
+  Snapshot `jarbas.hud/1` somente-leitura: postura, `mutations.allowed`
+  (deny-default por `allows_effects`, com `reason` estável + `detail`), cards
+  com `diff_preview` do staging e a fila diferida. Nenhuma escrita em disco no
+  caminho de leitura; o painel Slint do `openjarvis` (read-only) ainda não
+  consome o snapshot.
 
 ## Correções da auditoria — V-01..V-10, A2.1–A2.7, S-01..S-09 (2026-11-30)
 

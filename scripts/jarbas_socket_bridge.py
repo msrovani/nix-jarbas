@@ -880,6 +880,17 @@ def _run_bridge_command(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             return 0
 
+    if command == "hud":
+        # Snapshot de leitura pura para o painel: nenhum arquivo é escrito.
+        from jarbas_system0.hud_feed import build_hud_snapshot
+
+        try:
+            _print_json(build_hud_snapshot(bridge))
+        except (BridgeError, OSError) as exc:
+            print(f"erro: snapshot do HUD indisponível: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
     if command == "nix-propose":
         try:
             nix_text = Path(args.file).read_text(encoding="utf-8")
@@ -957,12 +968,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     commands = parser.add_subparsers(
-        dest="cmd", metavar="{status,watch,nix-propose,nix-approve,nix-reject}"
+        dest="cmd", metavar="{status,watch,hud,nix-propose,nix-approve,nix-reject}"
     )
     shared = _bridge_parent_parser()
 
     status = commands.add_parser(
         "status", help="postura viva, fila diferida e cards HITL", parents=[shared]
+    )
+
+    commands.add_parser(
+        "hud",
+        help="snapshot somente-leitura do painel (postura + mutação + cards)",
+        parents=[shared],
     )
 
     watch = commands.add_parser("watch", help="como status, em loop", parents=[shared])

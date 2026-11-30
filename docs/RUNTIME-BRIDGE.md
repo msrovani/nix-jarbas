@@ -6,8 +6,10 @@ A ponte fecha o ciclo **Física (`aether-governor`) → Postura/Veredito
 
 ```
 python/jarbas_system0/runtime_bridge.py     # JarbasRuntimeBridge
+python/jarbas_system0/hud_feed.py           # feed somente-leitura do HUD/daemon
 scripts/jarbas_socket_bridge.py             # CLI/daemon operacional
 python/jarbas_system0/tests/test_runtime_bridge.py
+python/jarbas_system0/tests/test_hud_feed.py
 ```
 
 ## Por que composição, e não fork
@@ -71,6 +73,36 @@ continua amarrado em `staging_digest`/`verdict_digest`.
 
 TTL vencido ⇒ card `expired`, `nix-confirm.request` nunca escrito.
 
+## Feed do HUD / daemon (`hud_feed.py`)
+
+O HUD do produto é Slint dentro do `openjarvis` upstream (read-only), então a
+integração não copia código para lá: a ponte publica **um contrato de leitura**
+(`jarbas.hud/1`) e o widget/daemon consome.
+
+| Campo | Conteúdo | Regra |
+|---|---|---|
+| `posture` | projeção de `poll_posture()` (`posture`, `admission`, `allows_effects`, `tick`, `cert_digest`, `identity_confidence`, `error`, `state_error`, …) | campo ausente continua `null`; nada é inventado |
+| `mutations.allowed` | `bool` = `allows_effects` | **único** sinal que habilita gatilho de mutação de sistema na interface |
+| `mutations.reason` | `ok` / `s0_unavailable` / `admission_quarantine` / `admission_require_hitl` / `posture_identityalert` / `posture_degradedlocked` | motivo estável para o painel; `detail` guarda o diagnóstico cru |
+| `cards.items[]` | `card_id`, `reason`, `status`, `ttl_remaining_s`, `staging_digest` (+`_short`), `cert_digest` (+`_short`), `receipt_mac`, `verdict_tick`, `attempts` (contagem), `diff_preview` | o humano aprova o que foi assinado (Nix renderizado do staging) |
+| `deferred` | `count` + `tail` da fila diferida | proatividade retida em `DeepFocus` |
+| `paths` | `data_dir`, `managed`, `cards` | para o painel apontar os arquivos |
+
+`build_hud_snapshot(bridge)` e `render_card(card)` **não escrevem em disco**:
+expiração de card e GC continuam exclusivos do caminho de escrita da ponte
+(A2.3c). Chamar o snapshot em loop é seguro e idempotente; `posture.changed`
+só vira `true` na transição.
+
+```python
+from jarbas_system0.hud_feed import build_hud_snapshot, render_card
+
+snapshot = build_hud_snapshot(bridge)
+if snapshot["mutations"]["allowed"]:
+    ...  # habilita propor/confirmar NX.1 e tools de efeito
+for card in snapshot["cards"]["items"]:
+    painel.texto = render_card(card)
+```
+
 ## CLI (`scripts/jarbas_socket_bridge.py`)
 
 Subcomandos novos, aditivos (o legado `--self-test`/`--posture`/`--decide`
@@ -79,6 +111,9 @@ continua idêntico):
 ```bash
 # postura viva + fila + cards pendentes
 python scripts/jarbas_socket_bridge.py status --data-dir /var/lib/nosd
+
+# snapshot somente-leitura para o HUD/daemon (postura + mutação + cards)
+python scripts/jarbas_socket_bridge.py hud --data-dir /var/lib/nosd
 
 # loop (Ctrl+C sai)
 python scripts/jarbas_socket_bridge.py watch --interval 2 --count -1
@@ -132,5 +167,8 @@ defeitos de caminho/CLI — ver o CHANGELOG (“Achados do smoke ao vivo”).
 - O smoke usou o `aether-governor` recém-iniciado (postura `DeepFocus`
   transitória). `IdentityAlert`/`DegradedLocked` só são exercitados nos testes
   unitários (frames sintéticos), não contra o servidor vivo.
-- `bind_openjarvis_runtime` foi testado com executor/proativo falsos; a
-  integração no HUD Slint/engine real ainda não foi feita.
+- `bind_openjarvis_runtime` foi testado com executor/proativo falsos. O feed
+  do HUD tem contrato próprio (`hud_feed.py`, `jarbas.hud/1`) e testes, mas o
+  painel Slint do `openjarvis` (read-only) ainda **não** consome o snapshot:
+  falta ligar o widget ao comando `hud`. Nenhum código foi copiado para dentro
+  do upstream.

@@ -85,7 +85,10 @@ As afirmações históricas "10011 passed" e "SQLite zero" foram uniformizadas.
 7. **Live USB em hardware real (GPU/tok/s)** — validado só em QEMU; em emulação a GPU é sempre 0% (não há passthrough), então o gate tok/s precisa de bare metal.
 8. **`tests/server/test_connector_test_isolation.py::test_delayed_sync_finishes_before_database_paths_are_restored`** — falha de isolamento pré-existente (tmp compartilhado, `sync_state.db`); não relacionado às mudanças deste plano.
 9. **`pin-utils 0.1.0` unmaintained** — transitivo de `futures`; sem patch upstream. Opção: silenciar com `cargo-audit.toml ignore`.
-10. **P2-06 parcial** — 40 `unwrap/expect` de produção Rust identificados (security 20, agents 12, learning 7, tools 3); correção em andamento quando o limite de uso foi atingido. P3-02 `reqwest-ssrf-guard` decidido NÃO adotar (reqwest 0.12 blocking).
+10. **P2-06** — **CONCLUÍDO (2026-11-30)**: clippy `unwrap_used`/`expect_used` em produção Rust = **0 warnings** (antes: 40 sites — security 20, agents 12, learning 7, tools 3). Todos os sites corrigidos: regexes estáticos em `Lazy` com `#[allow]` + comentário de invariante, `grpo.rs` `unwrap_or_default()`, `sqlite.rs` `expect` com prova, `native_openhands.rs` recompilado por chamada movido para `Lazy`. `cargo check` OK, 485 testes passando.
+11. **P3-04** — **CONCLUÍDO**: CI já tem job `supply-chain-audit` (cargo-audit + pip-audit report-only) e `security-sast.yml` (SAST + lock audit). `frontend.yml` fail-closed.
+12. **P3-05** — **CONCLUÍDO**: 4 testes de paridade nativa migrados de `pytest.skip` (invisível) para `pytest.xfail` (explícito no relatório): `test_capabilities.py`, `test_rate_limiter.py`, `test_optional_native_security.py`, `test_scanner.py`. Resultado: 101 passed, 81 xfailed (antes: skips invisíveis).
+13. **P3-06** — **CONCLUÍDO**: gates de cobertura por pacote já implementados no CI: security ≥85%, auth_middleware ≥70%, core.config ≥80%, global ≥60%.
 
 ## Rodada 2 da auditoria (tríade: sistemas + ofensiva + minimalismo) — 2026-11-28
 

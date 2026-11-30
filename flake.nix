@@ -82,6 +82,7 @@
         ./module/aether-service.nix
         # NX.1: anel declarativo (re-export; inerte ate `services.jarbasCortexRing.armRing`)
         ./module/cortex-nix-ring.nix
+        ./module/firstboot.nix
         ./module/live-usb.nix
         {
           services.jarbas-openjarvis.enable = true;
@@ -89,6 +90,12 @@
           # WSL. O deploy via `nixos-rebuild` na bancada mantém o venv uv.
           services.jarbas-openjarvis.useStorePackage = true;
           services.jarbas-openjarvis.storePackage = "${openjarvisStorePackage}";
+          # Firstboot/persistência: detecta 1ª execução, HW, Wi-Fi e gate OpenJarvis.
+          services.jarbasFirstboot.enable = true;
+          services.jarbasFirstboot.mode = "live";
+          services.jarbasFirstboot.openjarvisHome = "/var/lib/jarbas";
+          services.jarbasFirstboot.seedConfig = ./module/cortex/config.toml;
+          services.jarbasFirstboot.seedSoul = ./module/cortex/SOUL.md;
           # A ISO não contém os binários de AETHER/neural-sgdb (outros repos).
           # Backends caem para o padrão local; o roteamento heurístico segue.
           services.aether-api.enable = false;
@@ -106,6 +113,26 @@
           };
         }
       ];
+
+      # ── Bancada: mesmo sistema do live com o anel NX.1 armado ────────
+      # A ISO de distribuição (`jarvis-live`) continua fail-closed: o anel
+      # nasce desarmado (`armRing = false`). Este perfil derivado arma o anel
+      # para a bancada/VM, sem mudar o default de produção.
+      #   nix eval --raw \
+      #     '.#nixosConfigurations.jarvis-lab.config.systemd.services.nosd-nix-apply.serviceConfig.ExecStart'
+      # `receiptSecretFile` precisa existir root-only (0400) na máquina: sem
+      # ele a Fase 2 recusa (fail-closed) em vez de degradar em silêncio.
+      labSystem = liveSystem.extendModules {
+        modules = [
+          {
+            services.jarbasCortexRing = {
+              enable = true;
+              armRing = true;
+              receiptSecretFile = "/run/secrets/aether-hitl-secret";
+            };
+          }
+        ];
+      };
 
       # nixos-generators (deprecado) devolve a DERIVAÇÃO da ISO, sem `config`.
       # `nix flake check` exige nixosConfigurations.<name>.config.system.build.toplevel;
@@ -184,24 +211,61 @@
       };
 
       # ── Checks: a suíte Python roda no `nix flake check` (P3.5) ───
-      checks.${system}.python-tests =
-        pkgs.runCommand "jarbas-python-tests" {
-          nativeBuildInputs = [ pkgs.python312 ];
-        } ''
-          cp -r ${./python} ./python
-          mkdir -p scripts
-          cp ${./scripts/nx-ring.py} scripts/nx-ring.py
-          cp ${./scripts/jarbas_socket_bridge.py} scripts/jarbas_socket_bridge.py
-          export PYTHONDONTWRITEBYTECODE=1
-          python -m unittest discover -s python/jarbas_system0/tests
-          touch $out
-        '';
+      checks.${system} = {
+        python-tests =
+          pkgs.runCommand "jarbas-python-tests" {
+            nativeBuildInputs = [ pkgs.python312 ];
+          } ''
+            cp -r ${./python} ./python
+            mkdir -p scripts
+            cp ${./scripts/nx-ring.py} scripts/nx-ring.py
+            cp ${./scripts/jarbas_socket_bridge.py} scripts/jarbas_socket_bridge.py
+            export PYTHONDONTWRITEBYTECODE=1
+            python -m unittest discover -s python/jarbas_system0/tests
+            touch $out
+          '';
+
+        # Máquina de estados de primeiro boot/retomada (live USB e disco).
+        boot-tests =
+          pkgs.runCommand "jarbas-boot-tests" {
+            nativeBuildInputs = [ pkgs.python312 ];
+          } ''
+            cp -r ${./python} ./python
+            export PYTHONDONTWRITEBYTECODE=1
+            python -m unittest discover -s python/jarbas_boot/tests
+            touch $out
+          '';
+
+        # Bancada do helper root do anel (sem systemd, sem root): roda o script
+        # REAL de `nosd-nix-apply` (mesmo `ExecStart` do `jarvis-lab`) contra
+        # os cenários adversariais. `install` é o único binário substituído
+        # (o original exige root + grupo `nosd`); `nixos-rebuild` é stub.
+        nix-ring-helper =
+          pkgs.runCommand "jarbas-nix-ring-helper" {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.gnugrep
+              pkgs.gnused
+            ];
+            helper = labSystem.config.system.build.nosd-nix-apply;
+          } ''
+            cp ${./scripts/nx1-helper-test.sh} nx1-helper-test.sh
+            bash nx1-helper-test.sh --helper "$helper"
+            touch $out
+          '';
+      };
 
       # ── Modulo NixOS exportado (Fase 0+): serviços do organismo ───
       # Uso: importar em configuration.nix do NixOS-WSL
       #   imports = [ inputs.jarbas.nixosModules.jarbas ];
       # O estado declarado (tmpfiles) mora em `module/organismo.nix`; antes era
       # copiado aqui e já tinha divergido (faltavam /bin/true, aether/, ...).
+      # Sequência de boot/primeiro uso (live USB e disco instalado).
+      # Importe junto com o módulo do organismo e ligue com
+      #   services.jarbasFirstboot.enable = true;
+      nixosModules.jarbas-firstboot = ./module/firstboot.nix;
+
       nixosModules.jarbas = { pkgs, ... }: {
         imports = [ ./module/organismo.nix ];
         # Ollama como serviço declarado — CPU agora, GPU na Fase 7
@@ -223,5 +287,9 @@
           format = "iso";
           modules = liveModules;
         }) // { config = liveSystem.config; };
+
+      # Bancada/VM: anel NX.1 armado (o helper root real pode ser extraído e
+      # exercitado com `scripts/nx1-helper-test.sh` antes de tocar o metal).
+      nixosConfigurations.jarvis-lab = labSystem;
     };
 }

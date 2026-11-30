@@ -257,6 +257,35 @@ Para armar de verdade é preciso `armRing = true` (exporta `NOSD_NIX_RING=1`
 para os helpers) **e** um AETHER vivo com `AETHER_HITL_TOKEN` — sem os dois, o
 helper ignora o pedido e o gate não escreve `nix-confirm.request`.
 
+### Perfil de bancada (`jarvis-lab`) e ensaio do helper root
+
+O `flake.nix` deriva `nixosConfigurations.jarvis-lab` do mesmo conjunto de
+módulos da ISO, com o anel armado — a distribuição (`jarvis-live`) segue
+fail-closed:
+
+```nix
+services.jarbasCortexRing = {
+  enable = true;
+  armRing = true;
+  receiptSecretFile = "/run/secrets/aether-hitl-secret";  # root:root 0400
+};
+```
+
+O script do helper é um artefato construível (`system.build.nosd-nix-apply`),
+então ele pode ser exercitado sem systemd e sem root:
+
+```bash
+nix build --print-out-paths \
+  '.#nixosConfigurations.jarvis-lab.config.system.build.nosd-nix-apply'
+scripts/nx1-helper-test.sh            # extrai via nix build e roda os cenários
+scripts/nx1-helper-test.sh --helper /nix/store/…-nosd-nix-apply
+```
+
+Dois stubs apenas: `nixos-rebuild` (registra `build-vm`/`build`/`switch` e o
+exit code) e `install` (o real exige root + grupo `nosd`; o stub registra o
+argv e copia). O mesmo ensaio roda no `nix flake check` como
+`checks.x86_64-linux.nix-ring-helper`.
+
 ## Testes
 
 ```bash
@@ -264,7 +293,7 @@ python -m unittest discover -s python/jarbas_system0/tests -v
 ```
 
 `python -m unittest discover -s python/jarbas_system0/tests` roda a suíte
-inteira (101 casos no momento desta nota). O gate cobre allowlist
+inteira (110 casos no momento desta nota). O gate cobre allowlist
 (`boot.loader`, `openssh`), `_ = allowed` rejeitado, ReDoS (orçamento < 0,5 s
 para 64 KiB de `a.b.c…`), JSON render/rejeições, fluxo completo 200/`Act`
 (com asserção do header e do payload), bloqueio sob
@@ -274,6 +303,12 @@ rollback. `tests/test_nx_ring_shim.py` cobre o wrapper `scripts/nx-ring.py`
 (aviso de depreciação, `validate`/`apply` desarmado e armado, `confirm` sem
 HITL, `rollback`/`status`). O `opener` HTTP é injetado — nenhum teste depende
 de um AETHER real nem de `nix` instalado (`parse_cmd=None`).
+`tests/test_hud_feed.py` cobre o feed do painel (mutação bloqueada sem S0,
+`IdentityAlert`/quarentena, cards com diff e ausência de escrita em disco).
+
+O helper root é coberto em duas camadas: `scripts/nx1-helper-test.sh` (bancada,
+46 asserções em 18 cenários, exit 0) e `checks.x86_64-linux.nix-ring-helper`
+(o mesmo ensaio no sandbox do `nix build`).
 
 ## Verificação de eval (fecha o gap do `--parse`)
 
@@ -329,8 +364,11 @@ lib.mkMerge [ { …units… } (lib.mkIf (config.services ? nosd) { …env… }) 
   `flake.lock` — suficiente para o contrato do módulo, não para prometer o build
   do host. Rodar `nixos-rebuild build-vm` antes de armar o anel.
 
-- `nixos-rebuild build-vm/build/switch` **não** foram executados: só o parse
-  (`nix-instantiate --parse` via WSL NixOS) foi provado neste host Windows.
+- `nixos-rebuild build-vm/build/switch` reais **não** foram executados. O
+  **caminho** do helper (as três chamadas, o recibo, o TTL e o alvo) foi
+  exercitado com `nixos-rebuild` stub — bancada
+  `scripts/nx1-helper-test.sh` e `checks.nix-ring-helper` — mas o binário do
+  NixOS continua sem rodar neste host Windows.
 - O eval completo do módulo (`nixos-rebuild dry-build`) não rodou; a checagem
   foi sintática.
 - O contrato com o AETHER foi provado por injeção do `opener`, não contra um

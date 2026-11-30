@@ -91,14 +91,13 @@ in
   # uv (uvx llmfit) + ollama CLI no PATH do live
   environment.systemPackages = with pkgs; [ uv ollama python3 curl ];
 
-  # W3: persona + config do OpenJarvis no state dir do organismo. O console
-  # (user `jarbas`) e o jarvis-backend leem o mesmo config.toml/SOUL.md.
-  # "C" copia a cada boot: /var/lib/jarbas é tmpfs no live, e a fonte é
-  # sempre a store (a config do organismo é declarativa).
+  # W3: persona + config do OpenJarvis no state dir do organismo.
+  # Desde o firstboot (module/firstboot.nix) os arquivos são semeados APENAS
+  # quando ausentes, porque /var/lib/jarbas agora pode ser bind-mount do
+  # /persist no próprio USB. Copiar a cada boot (tmpfiles `C`) sobrescreveria
+  # a configuração do usuário guardada entre reinicializações.
   systemd.tmpfiles.rules = [
     "d /var/lib/jarbas 0750 jarbas jarbas -"
-    "C /var/lib/jarbas/config.toml 0640 jarbas jarbas - ${jarbasConfig}"
-    "C /var/lib/jarbas/SOUL.md 0640 jarbas jarbas - ${jarbasSoul}"
   ];
 
   # scripts do organismo deployados no live (f7 profile + model-fit)

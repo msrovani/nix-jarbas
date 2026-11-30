@@ -10,8 +10,20 @@
 #        (PLANO §3.2) aceita GPU só acima do limiar, senão degrada para cpu.
 set -euo pipefail
 
-marker="/var/lib/f7-profile-done"
+# Persistência (USB/disco): o marker e o perfil vivem no volume persistente
+# quando ele existe; sem ele o comportamento continua efêmero (modo degradado).
+persist="${JARBAS_PERSIST_ROOT:-/persist}"
+state_dir="${persist}/jarbas"
+if [[ -d "$state_dir" && -w "$persist" ]]; then
+  marker_dir="$state_dir/markers"
+  mkdir -p "$marker_dir"
+else
+  marker_dir="/var/lib"
+fi
+marker="$marker_dir/f7-profile.done"
 profile_file="/var/lib/jarbas/f7-ollama-profile"
+profile_marker="$marker_dir/nixos.profile.applied"
+profile_record="${state_dir}/nixos/profile"
 
 # Gate configurável (sem caminhos hardcoded): variáveis de ambiente lidas da
 # unit systemd (module/live-usb.nix) ou exportadas no primeiro boot.
@@ -20,9 +32,26 @@ ollama_host="${F7_OLLAMA_HOST:-http://127.0.0.1:11434}"
 model="${F7_TOKS_MODEL:-}"
 timeout_s="${F7_TOKS_TIMEOUT:-180}"
 
-if [[ -f "$marker" ]]; then
-  echo "[f7] perfil já aplicado nesta boot-reapply"
+if [[ -f "$marker" && -f "$profile_file" ]]; then
+  echo "[f7] perfil já aplicado (marker persistido); pulando detecção"
   exit 0
+fi
+
+# Retomada em HW idêntico: o firstboot já decidiu e o perfil está gravado.
+if [[ -f "$profile_record" && -f "$profile_marker" ]]; then
+  decision="$(python3 - "$state_dir/state.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    print(json.load(open(sys.argv[1], encoding="utf-8")).get("last_decision", ""))
+except Exception:
+    print("")
+PY
+)"
+  if [[ "$decision" == "RESUME_SAME_HW" ]]; then
+    echo "[f7] RESUME_SAME_HW: reaproveitando perfil $(cat "$profile_record")"
+    cp -f "$profile_record" "$profile_file" 2>/dev/null || true
+    exit 0
+  fi
 fi
 
 # Mede tokens/s com um prompt CURTO via /api/generate do ollama.
@@ -151,5 +180,8 @@ else
   echo "[f7] model-fit wrapper ausente — pulado (degradado: qwen3:0.6b default)" >&2
 fi
 
+mkdir -p "$(dirname "$profile_record")" 2>/dev/null || true
+printf '%s\n' "$detected" > "$profile_record" 2>/dev/null || true
+touch "$profile_marker" 2>/dev/null || true
 touch "$marker"
 echo "[f7] perfil do organismo marcado: $detected"

@@ -332,6 +332,12 @@ in
       "d ${cfg.stateDir} 0770 root nosd -"
     ];
 
+    # O `ExecStart` da unit é só o caminho do script: `nix eval` não instancia
+    # a derivação. Expor em `system.build` é o que permite
+    #   nix build .#nixosConfigurations.<host>.config.system.build.nosd-nix-apply
+    # realizar e exercitar o script real antes de tocar no metal.
+    system.build.nosd-nix-apply = applyScript;
+
     systemd.paths.nosd-nix-apply = {
       wantedBy = [ "multi-user.target" ];
       pathConfig = {
