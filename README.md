@@ -74,6 +74,13 @@ Fluxo `G3.2`: `staging` → `nix-apply.request` → `build-vm` → `nixos-rebuil
 
 Desenho e matriz fail-closed: `docs/NX1-TWO-PHASE-AETHER.md`.
 
+Camada de auto-aprendizado sobre o anel (OPAR): indexador `options.json → nsgdb`
+(`python/jarbas_system0/nix_knowledge_indexer.py`), loop de síntese com
+auto-correção (`python/jarbas_system0/nix_self_repair_loop.py`), semente de
+receitas de hardware (`python/jarbas_system0/device_recipes.py`) e o contrato
+de memória com autoridade 96/200 (`python/jarbas_system0/nix_memory.py`) —
+desenho completo em `docs/OPAR-NIX-SELF-LEARNING.md`.
+
 Ponte viva (postura em tempo real, retenção em `DeepFocus` e cards HITL
 `propose → approve → confirm`): `python/jarbas_system0/runtime_bridge.py` +
 subcomandos `status`/`watch`/`nix-propose`/`nix-approve`/`nix-reject` de

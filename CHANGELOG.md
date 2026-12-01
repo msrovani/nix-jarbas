@@ -2,6 +2,34 @@
 
 Organismo completo: NixOS (corpo) + OpenJarvis (córtex) + neural-sgdb (hipocampo) + AETHER (cerebelo).
 
+## OPAR: auto-aprendizado sobre a base NixOS (engrenagens 1–3) — 2026-12-01
+
+O NixOS como oráculo matemático determinístico: a IA aprende por ensaio
+empírico fechado sem nunca tocar o hospedeiro sem recibo Ed25519. Desenho e
+contrato: `docs/OPAR-NIX-SELF-LEARNING.md`.
+
+- **`nix_memory.py`**: contrato único de memória Nix no nsgdb (`NsgdbNixMemory`
+  via adapter MCP) com fallback JSONL append-only (`JsonlNixMemory`) para
+  dev/teste. Separação epistêmica: `authority 96` (docs/schema/hipótese) vs
+  `200` (verificado por build-vm + switch — promoção só explícita).
+- **`nix_knowledge_indexer.py`**: `options.json` da geração pinada → nsgdb
+  (key determinística `nix-option/<nome>`, supersede nativo) + módulos
+  canônicos de `nix/modules/` com attr paths declarados. `recall_context()` =
+  RAG local chamado antes de qualquer síntese. CLI: `index-options`,
+  `index-modules`, `recall`, `stats`.
+- **`device_recipes.py`**: semente DeviceRecipe — assinatura de hardware
+  (`/sys/class/drm`, `/sys/bus/usb/devices`) → proposta JSON no formato do
+  gate (pacote/kernelModules/firmware), zero tokens do System-2. Catálogo
+  semeado como `nix-recipe` (7 receitas + 2 módulos no fallback local).
+- **`nix_self_repair_loop.py`**: laço de síntese com auto-correção contra o
+  gate (`propose_and_stage` com `arm_ring=False` — nunca emite request file);
+  erro do avaliador realimenta o prompt (até 3 tentativas, `eval_cmd`
+  opcional para `eval-config.nix`/`build-vm`); patch aprovado → `nix-patch`
+  (96), falha final → `nix-antipattern` vinculada ao sha256 do candidato;
+  pós-switch: `promote` (→ 200) e `record-rollback`.
+- **Verificado:** 174/174 gates da suíte `jarbas_system0` (inclui 4 suítes
+  novas: memória, indexador, receitas, loop) + `py_compile` nos módulos.
+
 ## Simbiose auditada: HITL Ed25519 + frame AEAF v2 — 2026-12-01
 
 Fechamento das ondas 1–3 com quebra de protocolo controlada, smoke vivo e
