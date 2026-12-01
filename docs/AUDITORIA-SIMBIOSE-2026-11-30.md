@@ -231,3 +231,35 @@ comando permanece igual e o arquivo temporário é removido após o uso.
 
 **Ainda não verificado:** `nixos-rebuild build-vm/build/switch` em metal (host
 Windows / sem systemd).
+
+### 8.6 Correção de honestidade: soberania assimétrica é parcial
+
+O recibo **v2** é Ed25519 com chave privada fora do anel de execução, mas
+`receipt_mac` (HMAC v1) **continua sendo emitido e verificado** para manter
+compatibilidade com consumidores antigos. Portanto o helper root ainda carrega
+`nix-receipt` (segredo HMAC) além de `nix-receipt-pub`. A assimetria completa
+ocorre somente quando `receipt_mac` v1 for descontinuado e o helper passar a
+exigir exclusivamente `receipt_sig` — decisão de migração a ser tomada com os
+consumidores (`system0_gates`, `jarbas_socket_bridge`, `aether-decision`).
+
+### 8.7 Checklist para bancada metal (NixOS)
+
+1. Compilar a borda com unwind:
+   ```bash
+   cargo build --profile release-unwind --features api --bin aether-api
+   ```
+2. Provisionar a chave pública root-only (`0400`, `root:root`) apontada por
+   `services.jarbasCortexRing.receiptPublicKeyFile` e validar sem ativar o host:
+   ```bash
+   sudo nixos-rebuild build-vm --flake .#jarvis-live
+   ```
+3. Após subir a VM ou a unidade, conferir a injeção de credencial:
+   ```bash
+   systemctl show nosd-nix-apply.service -p LoadCredential -p ExecStart
+   ```
+
+Nota operacional: no smoke vivo o veredito foi aceito na 5ª tentativa porque
+`cert_digest` rotaciona a cada 250 ms e a borda só registra a janela
+`CERT_WINDOW=16` quando recebe um POST. Em produção, reler o frame `AEAF`
+imediatamente antes do POST (ou repetir uma vez em `stale_or_unknown_cert`)
+evita o falso-negativo na primeira chamada.
