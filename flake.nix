@@ -86,6 +86,25 @@
       # é a próxima fase — não bloqueia o E2E atual.
       # Em produção metal: JARBAS_AETHER_BIN + JARBAS_NSGDB_BIN env vars.
 
+      # ── Binários AETHER (pré-compilados no WSL, copiados para a store) ──
+      aetherPkg = pkgs.runCommand "aether-bin" { } ''
+        mkdir -p $out/bin
+        cp ${./nix/aether-bin/aether-api} $out/bin/aether-api
+        cp ${./nix/aether-bin/aether-governor} $out/bin/aether-governor
+        chmod +x $out/bin/*
+      '';
+
+      # ── Frontend estático minimal ───────────────────────────────────────
+      frontendPkg = pkgs.runCommand "jarvis-frontend-dist" { } ''
+        mkdir -p $out/share/jarvis-frontend
+        cp ${./nix/frontend-dist/index.html} $out/share/jarvis-frontend/
+      '';
+
+      # ── Servidor estático do frontend (python3 http.server da store) ────
+      frontendServerPkg = pkgs.writeShellScriptBin "jarvis-frontend-serve" ''
+        exec ${pkgs.python3}/bin/python3 -m http.server 5173 --bind 0.0.0.0 --directory ${frontendPkg}/share/jarvis-frontend
+      '';
+
       liveModules = [
         ./module/organismo.nix
         ./module/services.nix
@@ -128,14 +147,54 @@
       labSystem = liveSystem.extendModules {
         modules = [
           {
+            services.getty.autologinUser = lib.mkVMOverride "root";
             services.aether-api.enable = lib.mkForce true;
+            systemd.services.aether-api.serviceConfig.User = lib.mkForce "root";
+            # ── Binários AETHER da store (sem virtiofs) ─────────────────────
+            services.aether-api.package = lib.mkForce "${aetherPkg}/bin/aether-api";
+            systemd.services.aether-governor = {
+              description = "AETHER governor - frame AEAF v2";
+              wantedBy = [ "multi-user.target" ];
+              environment.AETHER_S0_DIR = "/dev/shm";
+              serviceConfig.User = "root";
+              serviceConfig.ExecStart = lib.mkForce "${aetherPkg}/bin/aether-governor --headless --no-lan --quiet";
+              serviceConfig.Restart = "always";
+            };
+            systemd.services.aether-api = {
+              path = [ pkgs.openssl ];
+              serviceConfig.ExecStart = lib.mkForce "${aetherPkg}/bin/aether-api 127.0.0.1:8100 --ledger /var/lib/jarbas/aether/ledger.jsonl --sgdb mock --sgdb-outbox /var/lib/jarbas/aether/outbox.jsonl";
+              environment = {
+                AETHER_HITL_TOKEN = lib.mkForce "dev-hitl-255";
+                AETHER_HITL_SIGNING_KEY = lib.mkForce "/run/secrets/aether-hitl-key";
+              };
+            };
+            # ── Frontend: servidor estático da store ────────────────────────
+            systemd.services.jarvis-frontend-serve = {
+              description = "OpenJarvis frontend (static, port 5173)";
+              wantedBy = [ "multi-user.target" ];
+              serviceConfig.User = "root";
+              serviceConfig.ExecStart = "${frontendServerPkg}/bin/jarvis-frontend-serve";
+              serviceConfig.Restart = "always";
+            };
+            
+
+            # ── build-vm-with-bootloader: store autocontida ─────────────────
             virtualisation.vmVariant = {
+              virtualisation.useBootLoader = true;
+              virtualisation.useNixStoreImage = true;
+              virtualisation.diskSize = 6144;
               virtualisation.memorySize = 4096;
               virtualisation.cores = 2;
               virtualisation.writableStore = true;
               virtualisation.writableStoreUseTmpfs = false;
-              nix.nixPath = [ "nixpkgs=${nixpkgs}" "nixos=/nix/store/qbr8hmkwvspln5nbs1qch660cfba6a1z-source/nixos" ];
+              nix.nixPath = [ "nixpkgs=${nixpkgs}" "nixos=${nixpkgs}/nixos" ];
               nix.registry.nixpkgs.flake = nixpkgs;
+              virtualisation.additionalPaths = [
+                nixpkgs
+                aetherPkg
+                frontendPkg
+                frontendServerPkg
+              ];
               virtualisation.forwardPorts = [
                 { from = "host"; host.port = 2222; guest.port = 22; }
                 { from = "host"; host.port = 15173; guest.port = 5173; }
@@ -148,63 +207,9 @@
                 settings.PasswordAuthentication = true;
               };
               users.users.root.initialPassword = "qemu-test";
-              users.users.root.openssh.authorizedKeys.keys = [ ];
-              services.getty.autologinUser = lib.mkVMOverride "root";
-              environment.systemPackages = [ pkgs.openssl pkgs.vim pkgs.htop ];
-              # ---- bootstrap: segredos + bin�rios + dirs ----
-              systemd.services.qemu-hitl-bootstrap = {
-                description = "QEMU first-boot: HITL secrets + AETHER + dirs";
-                wantedBy = [ "multi-user.target" ];
-                before = [ "aether-api.service" "nosd-nix-apply.service" "nosd-nix-apply.path" "jarvis-backend.service" "jarvis-frontend.service" ];
-                serviceConfig.Type = "oneshot";
-                serviceConfig.RemainAfterExit = true;
-                serviceConfig.ExecStart = "${pkgs.writeShellScript "qemu-hitl-bootstrap" ''
-                  set -eu
-                  SRC=""
-                  for d in /tmp/shared /var/lib/nixos-vm /shared /mnt/shared; do
-                    if [ -f "$d/hitl_token.txt" ]; then SRC="$d"; break; fi
-                  done
-                  [ -n "$SRC" ] || { echo "bootstrap: secrets not found"; exit 1; }
-                  mkdir -p /run/secrets /run/aether /var/lib/jarbas/aether /var/lib/jarbas/aether-sgdb /var/lib/nosd
-                  install -m 0400 -o root -g root "$SRC/hitl_token.txt" /run/secrets/aether-hitl-secret
-                  install -m 0400 -o root -g root "$SRC/hitl.env" /run/secrets/aether-hitl.env
-                  install -m 0400 -o root -g root "$SRC/hitl_ed25519.key" /run/secrets/aether-hitl-key
-                  install -m 0444 -o root -g root "$SRC/hitl_ed25519.pub" /run/secrets/aether-hitl-pub
-                  if [ -f "$SRC/aether-api" ]; then
-                    install -m 0755 "$SRC/aether-api" /run/aether/aether-api
-                    install -m 0755 "$SRC/aether-governor" /run/aether/aether-governor
-                  fi
-                  echo "bootstrap: done"
-                ''}";
-              };
-              # ---- aether-governor + aether-api: User=root, ExecStart string ----
-              systemd.services.aether-governor = {
-                description = "AETHER governor AEAF v2";
-                wantedBy = [ "multi-user.target" ];
-                environment.AETHER_S0_DIR = "/dev/shm";
-                serviceConfig.User = "root";
-                serviceConfig.ExecStart = lib.mkForce "/run/aether/aether-governor --headless --no-lan --quiet";
-                serviceConfig.Restart = lib.mkForce "always";
-              };
-              systemd.services.aether-api = {
-                path = [ pkgs.openssl ];
-                serviceConfig.User = lib.mkForce "root";
-                serviceConfig.ExecStart = lib.mkForce
-                  "/run/aether/aether-api 127.0.0.1:8100 --ledger /var/lib/jarbas/aether/ledger.jsonl --sgdb mock --sgdb-outbox /var/lib/jarbas/aether/outbox.jsonl";
-                environment = {
-                  AETHER_HITL_TOKEN = lib.mkForce "dev-hitl-255";
-                  AETHER_HITL_SIGNING_KEY = lib.mkForce "/run/secrets/aether-hitl-key";
-                };
-              };
-              # ---- jarvis-backend/frontend: User=root, paths v�lidos ----
-              systemd.services.jarvis-backend.serviceConfig.User = lib.mkVMOverride "root";
-              systemd.services.jarvis-frontend.serviceConfig.User = lib.mkVMOverride "root";
-              systemd.services.jarvis-frontend.serviceConfig.ReadWritePaths = lib.mkVMOverride [ "/var/lib/jarbas" ];
-              systemd.services.jarvis-frontend.environment = lib.mkVMOverride {
-                OPENJARVIS_HOME = "/var/lib/jarbas";
-                OPENJARVIS_FRONTEND_DIR = "/var/lib/jarbas/frontend";
-              };
-              # ---- ring armado ----
+              
+              environment.systemPackages = [ pkgs.openssl aetherPkg ];
+              # ── Ring armado ────────────────────────────────────────────────
               services.jarbasCortexRing = {
                 enable = true;
                 armRing = true;
