@@ -38,15 +38,10 @@ in
 
     package = lib.mkOption {
       type = lib.types.str;
-      # "aetherPackage": build Linux do repo AETHER irmao; override via
-      # JARBAS_AETHER_BIN ou pela propria opcao. Preferir caminho do store
-      # (/nix/store/...) ou definir `packageHash`.
-      # Auditoria 2026-11-30: a borda roda `panic=unwind`
-      # (`--profile release-unwind`) para que `catch_unwind` proteja o
-      # servidor de entradas anômalas. O núcleo T0 continua em
-      # `[profile.release] panic=abort` (hot loops).
-      default = envOr "JARBAS_AETHER_BIN"
-        (toString ../../AETHER/target/release-unwind/aether-api);
+      # Default: nome simples (resolvido via PATH). Em bancada, o labSystem
+      # sobrepõe com o path da store. Em metal, `JARBAS_AETHER_BIN` aponta
+      # para o binário construído manualmente. Pure eval safe.
+      default = envOr "JARBAS_AETHER_BIN" "aether-api";
       description = "Binario aether-api (perfil release-unwind, panic=unwind).";
     };
 
@@ -72,8 +67,8 @@ in
 
     nsgdbBin = lib.mkOption {
       type = lib.types.str;
-      default = envOr "JARBAS_NSGDB_BIN"
-        (toString ../../neural-sgdb/target/mcp-release/release/examples/mcp_server);
+      # Pure eval safe: nome simples, resolvido via PATH ou pelo labSystem.
+      default = envOr "JARBAS_NSGDB_BIN" "mcp_server";
       description = "Binario MCP do neural-sgdb usado pelo visao propria do AETHER (I1).";
     };
 

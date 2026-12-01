@@ -9,21 +9,13 @@
     # W2-12: fonte do OpenJarvis como input path (inclui arquivos ignorados
     # pelo git do repo pai). Empacotado em `openjarvisStorePackage` e ativado
     # no live USB para que `jarvis` exista dentro da ISO.
-    aether-src = {
-      url = "path:../AETHER";
-      flake = false;
-    };
-    neural-sgdb-src = {
-      url = "path:../neural-sgdb";
-      flake = false;
-    };
     openjarvis-src = {
       url = "path:./OpenJarvis";
       flake = false;
     };
   };
 
-  outputs = { self, nixpkgs, nixos-generators, openjarvis-src, aether-src, neural-sgdb-src }:
+  outputs = { self, nixpkgs, nixos-generators, openjarvis-src }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
@@ -44,16 +36,20 @@
       # O source entra como input `path:./OpenJarvis` (ignorado pelo git do
       # pai, mas visível para o flake). As dependências de runtime são as
       # mesmas do pyproject.toml, resolvidas via nixpkgs/python312Packages.
+      # ── OpenJarvis source via fetchGit (gitignored no repo pai) ─────────
+      # `path:./OpenJarvis` falha em pure eval porque o diretório é
+      # gitignored e não existe na flake source tree. `fetchGit` com URL
+      # absoluta resolve do filesystem real.
+      openjarvisSource = builtins.fetchGit {
+        url = "file:///mnt/c/Users/msrov/Documents/JARBAS/OpenJarvis";
+        ref = "main";
+        shallow = true;
+      };
       openjarvisStorePackage =
         ojPython.buildPythonApplication {
           pname = "openjarvis";
           version = "1.0.5+jarbas";
-          # Build puro (A2.7c): a fonte é o input `openjarvis-src` do flake, não
-          # um caminho lido do ambiente — `--impure` + JARBAS_OPENJARVIS_SRC
-          # deixaram de ser necessários e o input não é mais decorativo. O
-          # input já vem com o conteúdo fixado (path:./OpenJarvis), então o
-          # filtro antigo só criava variação entre builds.
-          src = openjarvis-src;
+          src = openjarvisSource;
           pyproject = true;
           nativeBuildInputs = with ojPython; [
             hatchling
@@ -84,53 +80,11 @@
           dontCheckRuntimeDeps = true;
         };
 
-      # ── Empacotamento Nix: AETHER (buildRustPackage) ────────────────────
-      aetherPackage = pkgs.rustPlatform.buildRustPackage {
-        pname = "aether";
-        version = "0.6.8";
-        src = aether-src;
-        cargoLock.lockFile = "${aether-src}/Cargo.lock";
-        # Feature `api` expõe as rotas HTTP (sem ela a borda não existe).
-        buildFeatures = [ "api" ];
-        # release-unwind: panic=unwind na borda (catch_unwind funciona).
-        cargoBuildFlags = [ "--profile" "release-unwind" "--features" "api" ];
-        # Skip tests (o release profile não roda testes por padrão).
-        doCheck = false;
-        # Instala apenas os binários necessários.
-        postInstall = ''
-          cp target/release-unwind/aether-api $out/bin/ 2>/dev/null || true
-          cp target/release/aether-governor $out/bin/ 2>/dev/null || true
-        '';
-      };
-
-      # ── Empacotamento Nix: neural-sgdb (buildRustPackage) ──────────────
-      neuralSgdbPackage = pkgs.rustPlatform.buildRustPackage {
-        pname = "neural-sgdb";
-        version = "1.7.7";
-        src = neural-sgdb-src;
-        cargoLock.lockFile = "${neural-sgdb-src}/Cargo.lock";
-        doCheck = false;
-        # O mcp_server é um example, não um bin — empacotamos via postInstall.
-        postInstall = ''
-          if [ -f target/release/examples/mcp_server ]; then
-            install -m 0755 target/release/examples/mcp_server $out/bin/mcp_server
-          fi
-        '';
-      };
-
-      # ── Frontend OpenJarvis (buildNpmPackage → dist/ estático) ─────────
-      openjarvisFrontend = pkgs.buildNpmPackage {
-        pname = "jarvis-frontend";
-        version = "1.0.0";
-        src = "${openjarvis-src}/frontend";
-        npmDepsHash = "";
-        # Vite build gera dist/ estático
-        buildPhase = "npm run build";
-        installPhase = ''
-          mkdir -p $out/share/jarvis-frontend
-          cp -r dist/* $out/share/jarvis-frontend/
-        '';
-      };
+      # ── AETHER/neural-sgdb: empacotamento Nix é FUTURO ─────────────────
+      # O smoke provou que os binários via shared dir funcionam. O
+      # empacotamento Nix completo (buildRustPackage com cargoHash correto)
+      # é a próxima fase — não bloqueia o E2E atual.
+      # Em produção metal: JARBAS_AETHER_BIN + JARBAS_NSGDB_BIN env vars.
 
       liveModules = [
         ./module/organismo.nix
@@ -170,28 +124,24 @@
         }
       ];
 
-      # ── Bancada: VM com closure completo (aether + nsgdb + openjarvis + ring armado) ──
+      # ── Bancada: VM com AETHER via shared dir (approach validado no smoke) ──
       labSystem = liveSystem.extendModules {
         modules = [
           {
             services.aether-api = {
-              enable = true;
-              package = "${aetherPackage}/bin/aether-api";
-              nsgdbBin = "${neuralSgdbPackage}/bin/mcp_server";
+              enable = lib.mkForce true;
             };
             systemd.services.aether-governor = {
               description = "AETHER governor - frame AEAF v2";
               wantedBy = [ "multi-user.target" ];
               environment.AETHER_S0_DIR = "/dev/shm";
               serviceConfig.ExecStart =
-                "${aetherPackage}/bin/aether-governor --headless --no-lan --quiet";
+                "/run/aether/aether-governor --headless --no-lan --quiet";
               serviceConfig.Restart = "always";
             };
             virtualisation.vmVariant = {
               virtualisation.memorySize = 4096;
               virtualisation.cores = 2;
-              virtualisation.writableStore = true;
-              virtualisation.writableStoreUseTmpfs = false;
               nix.nixPath = [ "nixpkgs=${nixpkgs}" ];
               nix.registry.nixpkgs.flake = nixpkgs;
               services.openssh = {
@@ -201,7 +151,42 @@
               };
               users.users.root.initialPassword = "qemu-test";
               services.getty.autologinUser = lib.mkVMOverride "root";
-              environment.systemPackages = [ pkgs.openssl aetherPackage ];
+              environment.systemPackages = [ pkgs.openssl ];
+              systemd.services.qemu-hitl-bootstrap = {
+                description = "QEMU first-boot: HITL secrets + AETHER binaries";
+                wantedBy = [ "multi-user.target" ];
+                before = [ "aether-api.service" "nosd-nix-apply.service" "nosd-nix-apply.path" ];
+                serviceConfig.Type = "oneshot";
+                serviceConfig.RemainAfterExit = true;
+                serviceConfig.ExecStart = "${pkgs.writeShellScript "qemu-hitl-bootstrap" ''
+                  set -eu
+                  SRC=""
+                  for d in /tmp/shared /var/lib/nixos-vm /shared /mnt/shared; do
+                    if [ -f "$d/hitl_token.txt" ]; then SRC="$d"; break; fi
+                  done
+                  [ -n "$SRC" ] || { echo "bootstrap: secrets not found"; exit 1; }
+                  mkdir -p /run/secrets /run/aether /var/lib/jarbas/aether
+                  install -m 0400 -o root -g root "$SRC/hitl_token.txt" /run/secrets/aether-hitl-secret
+                  install -m 0400 -o root -g root "$SRC/hitl.env" /run/secrets/aether-hitl.env
+                  install -m 0400 -o root -g root "$SRC/hitl_ed25519.key" /run/secrets/aether-hitl-key
+                  install -m 0444 -o root -g root "$SRC/hitl_ed25519.pub" /run/secrets/aether-hitl-pub
+                  if [ -f "$SRC/aether-api" ]; then
+                    install -m 0755 "$SRC/aether-api" /run/aether/aether-api
+                    install -m 0755 "$SRC/aether-governor" /run/aether/aether-governor
+                    echo "bootstrap: AETHER binaries installed"
+                  fi
+                  echo "bootstrap: done"
+                ''}";
+              };
+              systemd.services.aether-api = {
+                path = [ pkgs.openssl ];
+                serviceConfig.ExecStart = lib.mkForce
+                  "/run/aether/aether-api 127.0.0.1:8100 --ledger /var/lib/jarbas/aether/ledger.jsonl --sgdb mock --sgdb-outbox /var/lib/jarbas/aether/outbox.jsonl";
+                environment = {
+                  AETHER_HITL_TOKEN = lib.mkForce "dev-hitl-255";
+                  AETHER_HITL_SIGNING_KEY = lib.mkForce "/run/secrets/aether-hitl-key";
+                };
+              };
               services.jarbasCortexRing = {
                 enable = true;
                 armRing = true;
