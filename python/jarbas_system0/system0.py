@@ -35,6 +35,7 @@ import hashlib
 import math
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -57,6 +58,7 @@ from .contracts import (
     pack_state,
     unpack_s0,
     unpack_state,
+    unpack_frame_v2,
 )
 
 # ---------------------------------------------------------------- contrato
@@ -121,6 +123,22 @@ class S0Snapshot:
     @classmethod
     def decode(cls, raw: bytes) -> S0Snapshot:
         fields = unpack_s0(raw)
+        return cls(
+            tick=int(fields["tick"]),  # type: ignore[arg-type]
+            r_order=float(fields["r_order"]),  # type: ignore[arg-type]
+            free_energy=float(fields["free_energy"]),  # type: ignore[arg-type]
+            self_field_err=float(fields["self_field_err"]),  # type: ignore[arg-type]
+            contradictions=int(fields["contradictions"]),  # type: ignore[arg-type]
+            flow_regime=int(fields["flow_regime"]),  # type: ignore[arg-type]
+            niche_role=int(fields["niche_role"]),  # type: ignore[arg-type]
+            flags=int(fields["flags"]),  # type: ignore[arg-type]
+            cert_digest=fields["cert_digest"],  # type: ignore[arg-type]
+        )
+
+    @classmethod
+    def decode_frame_v2(cls, raw: bytes) -> S0Snapshot:
+        """Metade S0 do frame ``AEAF`` v2 (112 B)."""
+        fields, _ = unpack_frame_v2(raw)
         return cls(
             tick=int(fields["tick"]),  # type: ignore[arg-type]
             r_order=float(fields["r_order"]),  # type: ignore[arg-type]
@@ -214,6 +232,21 @@ class GovernorState:
     @classmethod
     def decode(cls, raw: bytes) -> GovernorState:
         fields = unpack_state(raw)
+        return cls(
+            coherence_r=float(fields["coherence_r"]),  # type: ignore[arg-type]
+            identity_confidence=float(fields["identity_confidence"]),  # type: ignore[arg-type]
+            free_energy=float(fields["free_energy"]),  # type: ignore[arg-type]
+            flow_regime=int(fields["flow_regime"]),  # type: ignore[arg-type]
+            niche_role=int(fields["niche_role"]),  # type: ignore[arg-type]
+            lan_peers=int(fields["lan_peers"]),  # type: ignore[arg-type]
+            cycle_us=int(fields["cycle_us"]),  # type: ignore[arg-type]
+            period_us=int(fields["period_us"]),  # type: ignore[arg-type]
+        )
+
+    @classmethod
+    def decode_frame_v2(cls, raw: bytes) -> GovernorState:
+        """Metade de estado do frame ``AEAF`` v2 (112 B)."""
+        _, fields = unpack_frame_v2(raw)
         return cls(
             coherence_r=float(fields["coherence_r"]),  # type: ignore[arg-type]
             identity_confidence=float(fields["identity_confidence"]),  # type: ignore[arg-type]
@@ -394,6 +427,12 @@ def default_state_path() -> Path:
     return Path(raw) if raw else shared_dir() / "aether_state.bin"
 
 
+def default_frame_path() -> Path:
+    """Frame v2 ``AEAF`` de 112 B (S0 + estado no mesmo rename)."""
+    raw = os.environ.get("AETHER_FRAME_PATH", "").strip()
+    return Path(raw) if raw else shared_dir() / "aether_frame.bin"
+
+
 # ---------------------------------------------------------------- leitor
 
 
@@ -415,6 +454,8 @@ class System0Reader:
         self,
         s0_path: str | Path | None = None,
         state_path: str | Path | None = None,
+        frame_path: str | Path | None = None,
+        max_age_s: float | None = None,
     ) -> None:
         # Aceita o diretório compartilhado (``--s0 <dir>``) ou o arquivo: o
         # AETHER publica ``aether_s0.bin``/``aether_state.bin`` num diretório,
@@ -427,20 +468,57 @@ class System0Reader:
         if state.is_dir():
             state = state / "aether_state.bin"
         self.state_path = state
+        self.frame_path = Path(frame_path) if frame_path is not None else default_frame_path()
+        # stale: produtor parado não pode parecer "saudável" para sempre.
+        # 0 desliga (modo legado); default 2 s cobre a cadência de 250 ms.
+        raw_age = os.environ.get("JARBAS_S0_MAX_AGE_S", "2.0")
+        self.max_age_s = max_age_s if max_age_s is not None else float(raw_age)
         self._last_s0: S0Snapshot | None = None
         self._older_streak = 0
 
     def read(self) -> System0View:
         error: str | None = None
         s0: S0Snapshot | None = None
-        try:
-            s0 = S0Snapshot.decode(self.s0_path.read_bytes())
-        except FileNotFoundError:
-            error = "missing"
-        except FrameError as exc:
-            error = exc.reason
-        except OSError:
-            error = "io"
+        state_from_frame: GovernorState | None = None
+        from_v2 = False
+        source = str(self.s0_path)
+
+        # v2 primeiro: um único frame atômico elimina a janela cross-file.
+        # Se o frame existe mas é inválido, NÃO caímos para v1 em silêncio.
+        if self.frame_path.is_file():
+            try:
+                raw_frame = self.frame_path.read_bytes()
+                s0 = S0Snapshot.decode_frame_v2(raw_frame)
+                state_from_frame = GovernorState.decode_frame_v2(raw_frame)
+                from_v2 = True
+                source = str(self.frame_path)
+                if (
+                    self.max_age_s > 0
+                    and time.time() - self.frame_path.stat().st_mtime > self.max_age_s
+                ):
+                    error = "stale"
+                    s0 = None
+            except FrameError as exc:
+                error = f"v2_{exc.reason}"
+            except OSError:
+                error = "v2_io"
+
+        if not from_v2 and error is None:
+            try:
+                s0 = S0Snapshot.decode(self.s0_path.read_bytes())
+            except FileNotFoundError:
+                error = "missing"
+            except FrameError as exc:
+                error = exc.reason
+            except OSError:
+                error = "io"
+            if (
+                s0 is not None
+                and self.max_age_s > 0
+                and time.time() - self.s0_path.stat().st_mtime > self.max_age_s
+            ):
+                error = "stale"
+                s0 = None
 
         divergence: str | None = None
         epoch_reset = False
@@ -468,21 +546,33 @@ class System0Reader:
             self._last_s0 = s0
             self._older_streak = 0
 
-        state: GovernorState | None = None
+        state: GovernorState | None = state_from_frame
         state_error: str | None = None
-        try:
-            state = GovernorState.decode(self.state_path.read_bytes())
-        except FileNotFoundError:
-            state_error = "missing"
-        except FrameError as exc:
-            state_error = exc.reason
-        except OSError:
-            state_error = "io"
+        if from_v2:
+            if error == "stale":
+                state = None
+                state_error = "stale"
+        else:
+            try:
+                state = GovernorState.decode(self.state_path.read_bytes())
+            except FileNotFoundError:
+                state_error = "missing"
+            except FrameError as exc:
+                state_error = exc.reason
+            except OSError:
+                state_error = "io"
+            if (
+                state is not None
+                and self.max_age_s > 0
+                and time.time() - self.state_path.stat().st_mtime > self.max_age_s
+            ):
+                state = None
+                state_error = "stale"
 
         return System0View(
             s0=s0,
             state=state,
-            source="none" if s0 is None else str(self.s0_path),
+            source="none" if s0 is None else source,
             divergence=divergence,
             error=error,
             state_error=state_error,

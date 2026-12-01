@@ -41,9 +41,13 @@ in
       # "aetherPackage": build Linux do repo AETHER irmao; override via
       # JARBAS_AETHER_BIN ou pela propria opcao. Preferir caminho do store
       # (/nix/store/...) ou definir `packageHash`.
+      # Auditoria 2026-11-30: a borda roda `panic=unwind`
+      # (`--profile release-unwind`) para que `catch_unwind` proteja o
+      # servidor de entradas anômalas. O núcleo T0 continua em
+      # `[profile.release] panic=abort` (hot loops).
       default = envOr "JARBAS_AETHER_BIN"
-        (toString ../../AETHER/target/release/aether-api);
-      description = "Binario aether-api (build Linux do repo AETHER).";
+        (toString ../../AETHER/target/release-unwind/aether-api);
+      description = "Binario aether-api (perfil release-unwind, panic=unwind).";
     };
 
     packageHash = lib.mkOption {

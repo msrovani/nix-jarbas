@@ -46,6 +46,14 @@ STATE_BYTES = 32
 STATE_CRC_SPAN = 28
 STATE_STRUCT = struct.Struct("<fffBBHII4xI")
 
+# --------------------------------------------------- frame v2 `AEAF` (112 B)
+# Auditoria 2026-11-30: S0 (80 B) + estado (32 B) num único rename atômico.
+# Os 4 bytes reservados do estado carregam tick&0xFFFFFFFF (LE), amarrando
+# as duas metades. O consumidor prefere este frame quando presente/válido.
+FRAME_V2_BYTES = S0_BYTES + STATE_BYTES
+FRAME_V2_MAGIC = b"AEAF"
+FRAME_V2_TICK_OFFSET = S0_BYTES + 24
+
 
 class FrameError(ValueError):
     """Frame inválido. ``reason`` é estável para log/telemetria."""
@@ -196,8 +204,43 @@ def pack_state(
     return bytes(body) + struct.pack("<I", crc32(bytes(body)))
 
 
+def unpack_frame_v2(raw: bytes) -> tuple[dict[str, object], dict[str, object]]:
+    """Decodifica o frame ``AEAF`` de 112 B (S0 + estado do mesmo tick).
+
+    Recomputa o CRC de cada sub-frame e exige que o tick baixo gravado no
+    estado case com o S0 — um par divergente é recusado, não reconciliado.
+    """
+    if len(raw) != FRAME_V2_BYTES:
+        raise FrameError("bad_size", f"{len(raw)} bytes, esperado {FRAME_V2_BYTES}")
+    if raw[:4] != FRAME_V2_MAGIC:
+        raise FrameError("bad_header", f"magic {raw[:4]!r}")
+
+    s0_raw = bytearray(raw[:S0_BYTES])
+    # O CRC do frame v2 cobre o corpo JÁ com o magic AEAF.
+    s0_crc = crc32(bytes(s0_raw[:S0_CRC_SPAN]))
+    if s0_crc != struct.unpack("<I", bytes(s0_raw[S0_CRC_SPAN:S0_BYTES]))[0]:
+        raise FrameError("bad_crc", "CRC-32 da metade S0 do frame v2 não confere")
+    # Normaliza para o decodificador v1 (exige AES0) e recalcula o CRC.
+    s0_raw[:4] = S0_MAGIC
+    s0_crc = crc32(bytes(s0_raw[:S0_CRC_SPAN]))
+    s0_raw[S0_CRC_SPAN:S0_BYTES] = struct.pack("<I", s0_crc)
+    s0 = unpack_s0(bytes(s0_raw))
+
+    state_raw = bytearray(raw[S0_BYTES:])
+    tick_low = struct.unpack("<I", bytes(state_raw[24:28]))[0]
+    if tick_low != (int(s0["tick"]) & 0xFFFFFFFF):
+        raise FrameError("tick_mismatch", "estado e S0 não são do mesmo tick")
+    state_crc = crc32(bytes(state_raw[:STATE_CRC_SPAN]))
+    if state_crc != struct.unpack("<I", bytes(state_raw[STATE_CRC_SPAN:STATE_BYTES]))[0]:
+        raise FrameError("bad_crc", "CRC-32 da metade estado do frame v2 não confere")
+    return s0, unpack_state(bytes(state_raw))
+
+
 __all__ = [
     "FrameError",
+    "FRAME_V2_BYTES",
+    "FRAME_V2_MAGIC",
+    "FRAME_V2_TICK_OFFSET",
     "S0_AUTH_TIERS",
     "S0_BYTES",
     "S0_CERT_DIGEST_OFFSET",
@@ -216,4 +259,5 @@ __all__ = [
     "pack_state",
     "unpack_s0",
     "unpack_state",
+    "unpack_frame_v2",
 ]

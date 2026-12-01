@@ -11,6 +11,7 @@ import _bootstrap  # noqa: F401  (sys.path da raiz do repo)
 import os
 import struct
 import tempfile
+import unittest
 from pathlib import Path
 
 from jarbas_system0.system0 import (
@@ -324,3 +325,84 @@ def test_read_system0_avulso_aceita_fixture() -> None:
     assert resumo["posture"] == "Normal"
     assert resumo["tick"] == 7
     assert _f32(float(resumo["identity_confidence"]), 0.99)  # type: ignore[arg-type]
+
+
+class FrameV2AuditTests(unittest.TestCase):
+    """Auditoria 2026-11-30 — frame ``AEAF`` de 112 B (item 2 do plano)."""
+
+    @staticmethod
+    def _raw_v2(tick: int = 7) -> bytes:
+        from jarbas_system0.contracts import (
+            FRAME_V2_BYTES,
+            S0_BYTES,
+            S0_CRC_SPAN,
+            crc32,
+            pack_s0,
+            pack_state,
+        )
+
+        s0 = pack_s0(
+            tick=tick,
+            r_order=0.87,
+            free_energy=0.041,
+            self_field_err=0.02,
+            contradictions=0,
+            flow_regime=1,
+            niche_role=1,
+            flags=0,
+            cert_digest=b"\x11" * 32,
+        )
+        state = pack_state(
+            coherence_r=0.87,
+            identity_confidence=0.99,
+            free_energy=0.041,
+            flow_regime=1,
+            niche_role=1,
+            lan_peers=3,
+            cycle_us=412,
+            period_us=10_004,
+        )
+        raw = bytearray(b"AEAF" + s0[4:] + state)
+        assert len(raw) == FRAME_V2_BYTES
+        raw[S0_CRC_SPAN:S0_BYTES] = struct.pack("<I", crc32(bytes(raw[:S0_CRC_SPAN])))
+        raw[S0_BYTES + 24 : S0_BYTES + 28] = struct.pack("<I", tick & 0xFFFFFFFF)
+        raw[S0_BYTES + 28 :] = struct.pack("<I", crc32(bytes(raw[S0_BYTES : S0_BYTES + 28])))
+        return bytes(raw)
+
+    def test_roundtrip_e_recusa_tick_divergente(self) -> None:
+        from jarbas_system0.contracts import FRAME_V2_TICK_OFFSET, unpack_frame_v2
+
+        raw = self._raw_v2()
+        s0, state = unpack_frame_v2(raw)
+        self.assertEqual(s0["tick"], 7)
+        self.assertEqual(state["cycle_us"], 412)
+        bad = bytearray(raw)
+        bad[FRAME_V2_TICK_OFFSET] ^= 1
+        with self.assertRaises(ValueError):
+            unpack_frame_v2(bytes(bad))
+
+    def test_leitor_prefere_frame_v2_e_detecta_stale(self) -> None:
+        from jarbas_system0.contracts import FRAME_V2_TICK_OFFSET
+
+        with tempfile.TemporaryDirectory() as tmp:
+            frame = Path(tmp) / "aether_frame.bin"
+            frame.write_bytes(self._raw_v2())
+            reader = System0Reader(frame_path=frame, max_age_s=0)
+            view = reader.read()
+            self.assertEqual(view.tick, 7)
+            self.assertEqual(view.admission, "allow")
+            self.assertEqual(view.source, str(frame))
+
+            bad = bytearray(self._raw_v2())
+            bad[FRAME_V2_TICK_OFFSET] ^= 1
+            frame.write_bytes(bytes(bad))
+            reader = System0Reader(frame_path=frame, max_age_s=0)
+            self.assertEqual(reader.read().admission, "quarantine")
+
+            # produtor congelado: mtime antigo => stale, nunca "saudável"
+            frame.write_bytes(self._raw_v2())
+            os.utime(frame, (1, 1))
+            reader = System0Reader(frame_path=frame, max_age_s=2.0)
+            stale = reader.read()
+            self.assertEqual(stale.error, "stale")
+            self.assertEqual(stale.admission, "quarantine")

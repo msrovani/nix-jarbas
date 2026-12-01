@@ -24,8 +24,13 @@ from jarbas_system0.nix_ring_gate import (
     CONFIRM_TTL_S,
     RECEIPT_MISMATCH_REASON,
     RECEIPT_SECRET_MISSING_REASON,
+    RECEIPT_V2_SCHEMA,
     NixRingGate,
     receipt_canonical_string,
+    verify_receipt_signature,
+    verify_receipt_v2_bindings,
+    rollback_canonical_string,
+    sign_rollback,
     sha256_hex,
     validate_nix_text,
     verify_receipt_mac,
@@ -364,6 +369,33 @@ class NixRingGateTests(unittest.TestCase):
         self.assertIn("reason=", rb)
         self.assertIn(f"cert_digest={S0_CERT}", rb)
         self.assertIn(f"staging_digest={sha256_hex(nix.encode('utf-8'))}", rb)
+        self.assertIn("nonce=", rb)
+        self.assertIn("rollback_canonical=jarbas.rollback/1|", rb)
+        self.assertIn("rollback_mac=", rb)
+
+    def test_confirm_com_ts_no_futuro_e_tratado_como_expirado(self) -> None:
+        g = self.gate(opener=_opener(200, {"verdict": "Act", "effect_allowed": True}))
+        path = self.data_dir / "nix-confirm.request"
+        path.write_text("ts=9999999999\n", encoding="utf-8")
+        self.assertTrue(g.confirm_request_expired(now=1_700_000_000))
+
+    def test_rollback_mac_cobre_todos_os_campos(self) -> None:
+        g = self.gate(opener=_opener(200, {"verdict": "Act", "effect_allowed": True}))
+        with mock.patch.dict(
+            os.environ, {"AETHER_RECEIPT_SECRET": "segredo-de-teste"}, clear=False
+        ):
+            path = Path(g.request_rollback("hitl_rejected", cert_digest=S0_CERT, staging_digest="abc"))
+        text = path.read_text(encoding="utf-8")
+        fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        canonical = rollback_canonical_string(
+            ts=int(fields["ts"]),
+            cert_digest=S0_CERT,
+            staging_digest="abc",
+            reason="hitl_rejected",
+            nonce=fields["nonce"],
+        )
+        self.assertEqual(fields["rollback_canonical"], canonical)
+        self.assertEqual(fields["rollback_mac"], sign_rollback(canonical, "segredo-de-teste"))
 
     def test_nao_escreve_confirm_sem_hitl_token(self) -> None:
         op = _opener(200, {"verdict": "Act", "effect_allowed": True})
@@ -600,6 +632,57 @@ class NixRingGateTests(unittest.TestCase):
         r = g.confirm_switch(g.staging_path, "token-hitl", cert_digest=S0_CERT)
         self.assertTrue(r.ok, r.note)
         self.assertIsNotNone(r.receipt_mac)
+
+
+class ReceiptV2AuditTests(unittest.TestCase):
+    """Auditoria 2026-11-30 — recibo v2 com assinatura Ed25519."""
+
+    @staticmethod
+    def _payload(authority: int = 255, tick: int = 123) -> dict:
+        cert = "a" * 64
+        canonical = (
+            f"{RECEIPT_V2_SCHEMA}|{tick}|Normal|{cert}|none|Act|true|"
+            f"{authority}|1700000000|abcd"
+        )
+        return {
+            "schema": "aether.verdict/1",
+            "verdict": "Act",
+            "effect_allowed": True,
+            "posture": "Normal",
+            "cert_digest": cert,
+            "authority": authority,
+            "tick": tick,
+            "artifact_digest": None,
+            "receipt_schema": RECEIPT_V2_SCHEMA,
+            "receipt_canonical": canonical,
+            "receipt_sig": "ab" * 64,
+            "receipt_mac": "00" * 32,
+        }
+
+    def test_bindings_e_canonical_preferido(self) -> None:
+        payload = self._payload()
+        self.assertTrue(verify_receipt_v2_bindings(payload, payload["receipt_canonical"]))
+        self.assertEqual(receipt_canonical_string(payload), payload["receipt_canonical"])
+        # authority 120 não pode se passar por sanção humana
+        bad = self._payload(authority=120)
+        self.assertFalse(verify_receipt_v2_bindings(bad, bad["receipt_canonical"]))
+        with self.assertRaises(ValueError):
+            receipt_canonical_string(bad)
+
+    def test_assinatura_exigida_quando_chave_publica_configurada(self) -> None:
+        payload = self._payload()
+        with mock.patch.dict(
+            os.environ, {"AETHER_HITL_PUBLIC_KEY": "/run/secrets/hitl.pub"}, clear=False
+        ):
+            # sem chave pública o modo legado vale; com ela, openssl decide.
+            with mock.patch(
+                "jarbas_system0.nix_ring_gate.subprocess.run"
+            ) as runner:
+                runner.return_value.returncode = 0
+                self.assertTrue(verify_receipt_signature(payload))
+                self.assertIn("pkeyutl", runner.call_args.args[0])
+                runner.return_value.returncode = 1
+                self.assertFalse(verify_receipt_signature(payload))
 
 
 if __name__ == "__main__":

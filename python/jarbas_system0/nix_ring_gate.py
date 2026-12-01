@@ -33,6 +33,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import shutil
 import string
 import subprocess
@@ -56,6 +57,53 @@ RECEIPT_SCHEMA = "aether.receipt/1"
 RECEIPT_MISMATCH_REASON = "invalid_or_missing_receipt_mac"
 #: Motivo devolvido quando o recibo é exigido e não há segredo para conferir.
 RECEIPT_SECRET_MISSING_REASON = "receipt_secret_unavailable"
+
+# Auditoria 2026-11-30 (B-03/B-06): rollback e confirm ganham nonce de
+# single-use. O nonce do confirm viaja no request file; o helper root mantém
+# um ledger root-only em /run/lock/jarbas-nix e recusa replay. O rollback é
+# assinado com o mesmo segredo HMAC do recibo AETHER, mas com schema próprio
+# (a borda não emite veredito para rollback).
+ROLLBACK_SCHEMA = "jarbas.rollback/1"
+CONFIRM_NONCE_BYTES = 16
+
+# Recibo v2: assinatura Ed25519 com chave HUMANA separada do token do agente.
+# `AETHER_HITL_PUBLIC_KEY` aponta para a chave pública PEM; quando configurado,
+# um `Act` sem `receipt_sig` verificável é recusado (o v1/HMAC continua válido
+# como compatibilidade quando nenhuma chave pública é configurada).
+RECEIPT_V2_SCHEMA = "aether.receipt/2"
+HITL_PUBLIC_KEY_ENV = "AETHER_HITL_PUBLIC_KEY"
+OPENSSL_BIN_ENV = "JARBAS_OPENSSL_BIN"
+
+
+def rollback_canonical_string(
+    *,
+    ts: int,
+    cert_digest: str,
+    staging_digest: str,
+    reason: str,
+    nonce: str,
+) -> str:
+    """String canônica assinada pelo gate para ``nix-rollback.request``."""
+    safe_reason = str(reason).replace("|", "/").replace("\n", " ").strip()[:128]
+    return "|".join(
+        (
+            ROLLBACK_SCHEMA,
+            str(int(ts)),
+            str(cert_digest),
+            str(staging_digest),
+            safe_reason,
+            str(nonce),
+        )
+    )
+
+
+def sign_rollback(canonical: str, secret: str) -> str:
+    """HMAC-SHA256 do rollback; ``''`` quando não há segredo configurado."""
+    if not secret:
+        return ""
+    return hmac.new(
+        secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 # Allowlist/denylist conservadora para ai-managed.nix. A validação de sintaxe
 # (nix-instantiate --parse) é camada adicional quando disponível.
@@ -146,6 +194,71 @@ def normalize_digest(value: str | None) -> str | None:
     return digest
 
 
+def verify_receipt_v2_bindings(payload: dict[str, Any], canonical: str) -> bool:
+    """O canônico v2 não pode divergir dos campos ecoados na resposta."""
+    parts = canonical.split("|")
+    if len(parts) != 10 or parts[0] != RECEIPT_V2_SCHEMA:
+        return False
+    try:
+        expected = (
+            str(int(payload["tick"])),
+            str(payload["posture"]),
+            str(payload["cert_digest"]).strip().lower(),
+            "none" if payload.get("artifact_digest") is None else str(payload["artifact_digest"]).strip().lower(),
+            str(payload["verdict"]),
+            "true" if payload.get("effect_allowed") is True else "false",
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+    actual = (parts[1], parts[2], parts[3], parts[4], parts[5], parts[6])
+    # `authority` é assinado e tem de ser 255; `ts`/`nonce` não são ecoados,
+    # mas o helper root os confere contra o request file.
+    return actual == expected and parts[7] == "255" and all(parts[8:10])
+
+
+def verify_receipt_signature(payload: dict[str, Any]) -> bool:
+    """Verifica Ed25519 do recibo v2 com chave pública configurada.
+
+    Sem `AETHER_HITL_PUBLIC_KEY` a checagem fica desligada (modo legado v1).
+    """
+    pubkey = os.environ.get(HITL_PUBLIC_KEY_ENV, "").strip()
+    if not pubkey:
+        return True  # compatibilidade: sem chave pública, vale o HMAC v1
+    if payload.get("receipt_schema") != RECEIPT_V2_SCHEMA:
+        return False
+    sig = payload.get("receipt_sig")
+    canonical = payload.get("receipt_canonical")
+    if (
+        not isinstance(sig, str)
+        or not isinstance(canonical, str)
+        or not verify_receipt_v2_bindings(payload, canonical)
+    ):
+        return False
+    try:
+        signature = bytes.fromhex(sig.strip())
+    except ValueError:
+        return False
+    openssl = os.environ.get(OPENSSL_BIN_ENV, "openssl")
+    with tempfile.TemporaryDirectory() as tmp:
+        data = Path(tmp) / "canonical.bin"
+        sigfile = Path(tmp) / "canonical.sig"
+        data.write_bytes(canonical.encode("utf-8"))
+        sigfile.write_bytes(signature)
+        try:
+            result = subprocess.run(
+                [
+                    openssl, "pkeyutl", "-verify", "-rawin",
+                    "-pubin", "-inkey", pubkey,
+                    "-in", str(data), "-sigfile", str(sigfile),
+                ],
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            return False
+        return result.returncode == 0
+
+
 def receipt_canonical_string(payload: dict[str, Any]) -> str:
     """Reproduz a string canônica assinada pelo AETHER (``48eb123``).
 
@@ -155,6 +268,16 @@ def receipt_canonical_string(payload: dict[str, Any]) -> str:
     assinou. Campo obrigatório ausente/nulo levanta ``ValueError``: nunca se
     inventa valor para a conta bater.
     """
+    # v2: o servidor já devolve o canônico exato que assinou. Reusá-lo evita
+    # divergência de formatação; as amarrações são conferidas separadamente.
+    if payload.get("receipt_schema") == RECEIPT_V2_SCHEMA:
+        canonical = payload.get("receipt_canonical")
+        if (
+            isinstance(canonical, str)
+            and verify_receipt_v2_bindings(payload, canonical)
+        ):
+            return canonical
+        raise ValueError("receipt_canonical v2 ausente ou divergente dos campos ecoados")
     for name in ("tick", "posture", "cert_digest", "verdict"):
         if name not in payload:
             raise ValueError(f"resposta do AETHER sem {name}")
@@ -180,8 +303,27 @@ def receipt_canonical_string(payload: dict[str, Any]) -> str:
     )
 
 
+def receipt_canonical_v1_string(payload: dict[str, Any]) -> str:
+    """Canônico v1 (7 campos) — é o que ``receipt_mac`` assina."""
+    tick = payload["tick"]
+    if tick is None or payload.get("posture") is None or payload.get("cert_digest") is None:
+        raise ValueError("resposta do AETHER sem tick/posture/cert_digest")
+    artifact = payload.get("artifact_digest")
+    return "|".join(
+        (
+            RECEIPT_SCHEMA,
+            str(int(tick)),
+            str(payload["posture"]),
+            str(payload["cert_digest"]).strip().lower(),
+            "none" if artifact is None else str(artifact).strip().lower(),
+            str(payload["verdict"]),
+            "true" if payload.get("effect_allowed") is True else "false",
+        )
+    )
+
+
 def verify_receipt_mac(payload: dict[str, Any], secret: str) -> bool:
-    """Confere o ``receipt_mac`` recomputando o HMAC do canônico.
+    """Confere o ``receipt_mac`` recomputando o HMAC do canônico v1.
 
     Chave vazia nunca valida (a borda não emite HMAC de chave vazia) e a
     comparação é em tempo constante.
@@ -192,8 +334,8 @@ def verify_receipt_mac(payload: dict[str, Any], secret: str) -> bool:
     if not isinstance(provided, str) or not provided.strip():
         return False
     try:
-        canonical = receipt_canonical_string(payload)
-    except (TypeError, ValueError):
+        canonical = receipt_canonical_v1_string(payload)
+    except (TypeError, ValueError, KeyError):
         return False
     expected = hmac.new(
         secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
@@ -725,6 +867,15 @@ def fetch_aether_verdict(
                 raw,
                 RECEIPT_MISMATCH_REASON,
             )
+        if not verify_receipt_signature(raw):
+            return VerdictResult(
+                False,
+                http_status,
+                verdict,
+                effect_allowed,
+                raw,
+                "invalid_or_missing_hitl_signature",
+            )
         return VerdictResult(True, 200, verdict, effect_allowed, raw, "ok")
     return VerdictResult(
         False,
@@ -937,7 +1088,9 @@ class NixRingGate:
         raw = vr.raw if isinstance(vr.raw, dict) else {}
         tick = raw.get("tick")
         mac = raw.get("receipt_mac")
-        lines = [f"ts={_now()}"]
+        # B-06: nonce de single-use. O helper root registra o hash do recibo
+        # num ledger root-only e recusa o segundo uso do mesmo confirm.
+        lines = [f"ts={_now()}", f"nonce={secrets.token_hex(CONFIRM_NONCE_BYTES)}"]
         if cert:
             lines.append(f"cert_digest={cert}")
         lines.extend(
@@ -958,6 +1111,21 @@ class NixRingGate:
                 # O helper root recomputa o HMAC sobre esta string canônica;
                 # sem ela o recibo não é verificável por quem tem privilégio.
                 lines.append(f"receipt_canonical={receipt_canonical_string(raw)}")
+                schema = raw.get("receipt_schema")
+                if isinstance(schema, str) and schema:
+                    lines.append(f"receipt_schema={schema}")
+                    # HMAC v1 e assinatura v2 usam canônicos diferentes.
+                    try:
+                        lines.append(
+                            f"receipt_canonical_v1={receipt_canonical_v1_string(raw)}"
+                        )
+                    except (TypeError, ValueError, KeyError):
+                        pass
+                if raw.get("posture") is not None:
+                    lines.append(f"posture={raw['posture']}")
+                sig = raw.get("receipt_sig")
+                if isinstance(sig, str) and sig:
+                    lines.append(f"receipt_sig={sig}")
             except (TypeError, ValueError):
                 pass
         try:
@@ -995,7 +1163,29 @@ class NixRingGate:
         staging_digest: str = "",
     ) -> str:
         """Grava ``nix-rollback.request`` (única porta de rollback do anel)."""
-        lines = [f"ts={_now()}", f"reason={reason}", f"cert_digest={cert_digest}"]
+        # B-03: rollback só é confiável quando emitido pelo gate. O helper
+        # exige MAC sobre TODOS os campos (inclusive ts/nonce) e consome o
+        # nonce uma única vez; `touch` manual passa a ser recusado.
+        ts = _now()
+        nonce = secrets.token_hex(CONFIRM_NONCE_BYTES)
+        safe_reason = str(reason).replace("|", "/").replace("\n", " ").strip()[:128]
+        canonical = rollback_canonical_string(
+            ts=ts,
+            cert_digest=cert_digest,
+            staging_digest=staging_digest,
+            reason=safe_reason,
+            nonce=nonce,
+        )
+        secret = receipt_secret_from_env()
+        mac = sign_rollback(canonical, secret)
+        lines = [
+            f"ts={ts}",
+            f"reason={safe_reason}",
+            f"cert_digest={cert_digest}",
+            f"nonce={nonce}",
+            f"rollback_canonical={canonical}",
+            f"rollback_mac={mac}",
+        ]
         if staging_digest:
             lines.append(f"staging_digest={staging_digest}")
         _atomic_write(self.rollback_request_path, "\n".join(lines) + "\n")
@@ -1036,7 +1226,8 @@ class NixRingGate:
         if ts is None:
             return True
         age = (now if now is not None else _now()) - ts
-        return age > self.confirm_ttl_s
+        # B-06: timestamp futuro é replay/erro de relógio — nunca é válido.
+        return age < 0 or age > self.confirm_ttl_s
 
 
 # ---------------------------------------------------------------------- CLI
@@ -1235,6 +1426,7 @@ __all__ = [
     "RECEIPT_MISMATCH_REASON",
     "RECEIPT_SCHEMA",
     "RECEIPT_SECRET_MISSING_REASON",
+    "ROLLBACK_SCHEMA",
     "StageResult",
     "ValidationResult",
     "VerdictResult",
@@ -1250,6 +1442,8 @@ __all__ = [
     "receipt_secret_from_env",
     "render_proposal",
     "require_hitl_confirm",
+    "rollback_canonical_string",
+    "sign_rollback",
     "sha256_hex",
     "two_phase_enabled",
     "validate_nix_text",

@@ -2,6 +2,22 @@
 
 Organismo completo: NixOS (corpo) + OpenJarvis (córtex) + neural-sgdb (hipocampo) + AETHER (cerebelo).
 
+## Simbiose auditada: HITL Ed25519 + frame AEAF v2 — 2026-12-01
+
+Fechamento das ondas 1–3 com quebra de protocolo controlada, smoke vivo e
+validação Nix no WSL. Relatório: `docs/AUDITORIA-SIMBIOSE-2026-11-30.md`;
+lições duráveis: `docs/LEARNINGS-AUDITORIA-2026-12-01.md`.
+
+- **`aether.receipt/2`**: `authority=255`, `ts` e `nonce` entram no canônico
+  assinado com Ed25519; o helper root carrega só a chave pública. `receipt_mac`
+  v1 permanece como compatibilidade.
+- **Frame `AEAF` v2 (112 B)**: leitor prefere S0+estado num único frame atômico;
+  frame corrompido não faz fallback para v1; `mtime` antigo = `stale`.
+- **Anel Nix**: lock/ledgers root-only, nonce one-time, allowlist revalidada no
+  helper, `twoPhase` obrigatório quando armado, borda em `release-unwind`.
+- **Verificado:** 118 testes Python, 295 Rust (AETHER), 2 Rust (nsgdb),
+  `nix-instantiate --parse` nos 3 módulos, smoke ponta a ponta com veredito vivo.
+
 ## Auditoria tríade (ondas 1–3) — 2026-11-30
 
 Auditoria completa de 3 personas (sistemas + ofensiva + minimalismo) com 7 áreas,

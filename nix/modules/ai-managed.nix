@@ -2,9 +2,10 @@
 #
 # Este arquivo é a única parte de /etc/nixos que o anel pode reescrever.
 # O pipeline two-phase é:
-#   propose/stage -> nix-apply.request (Fase 1: build-vm + nixos-rebuild test)
-#   -> veredito AETHER (200/Act/effect_allowed==true + x-aether-hitl)
-#   -> nix-confirm.request (Fase 2: nixos-rebuild switch, TTL 600s)
+#   propose/stage -> nix-apply.request (Fase 1: build-vm + nixos-rebuild build,
+#   SEM ativação — `test` rodava activationScripts como root antes do veredito)
+#   -> veredito AETHER (authority=255/Act/effect_allowed==true + x-aether-hitl)
+#   -> nix-confirm.request (Fase 2: nixos-rebuild switch, TTL 600s + recibo HMAC)
 #
 # Allowlist conservadora (enforçada pelo gate de controle):
 #   environment.systemPackages, hardware.firmware, boot.kernelModules,

@@ -494,5 +494,35 @@ class ProactiveGateTests(unittest.TestCase):
         self.assertFalse(gate.should_notify("normal"))
 
 
+class AetherVerdictFailClosedAuditTest(unittest.TestCase):
+    """Auditoria 2026-11-30 (B-09/B-12)."""
+
+    def test_verdict_com_ok_false_nao_vira_evidencia(self) -> None:
+        from unittest import mock
+
+        from jarbas_system0.nix_ring_gate import VerdictResult
+        from jarbas_system0.system0_gates import AetherVerdictClient
+
+        forged = VerdictResult(
+            False,
+            200,
+            "Act",
+            True,
+            {"verdict": "Act", "effect_allowed": True},
+            "invalid_or_missing_receipt_mac",
+        )
+        with mock.patch(
+            "jarbas_system0.system0_gates.fetch_aether_verdict", return_value=forged
+        ):
+            client = AetherVerdictClient(base_url="http://127.0.0.1:8100")
+            self.assertIsNone(client.verdict(cert_digest="00" * 32))
+
+    def test_gate_tem_default_enforce(self) -> None:
+        from jarbas_system0.system0_gates import System0Gate
+
+        gate = System0Gate()
+        self.assertEqual(gate.mode, MODE_ENFORCE)
+
+
 if __name__ == "__main__":
     unittest.main()

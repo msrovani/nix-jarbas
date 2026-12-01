@@ -117,8 +117,9 @@ def _normalize_mode(raw: str | None) -> str:
     if mode in MODES:
         return mode
     if mode:
-        logger.warning("system0: modo inválido %r, usando %s", raw, MODE_SHADOW)
-    return MODE_SHADOW
+        # B-12: valor inválido não pode degradar para shadow (log-e-allow).
+        logger.warning("system0: modo inválido %r, usando %s", raw, MODE_ENFORCE)
+    return MODE_ENFORCE
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -296,8 +297,12 @@ class AetherVerdictClient:
 
     Antes este cliente tinha a própria regra de confiança (sem HITL, sem eco,
     sem MAC), diferente de :func:`jarbas_system0.nix_ring_gate.fetch_aether_verdict`.
-    Agora ele só monta os argumentos e devolve o JSON cru quando a borda
-    respondeu algo parseável; quem decide é :func:`evaluate_tool`.
+    Agora ele só monta os argumentos e devolve o JSON cru **somente quando o
+    gate declarou ``ok=True``**; quem decide é :func:`evaluate_tool`.
+
+    Auditoria 2026-11-30 (B-09): devolver ``raw`` mesmo com ``ok=False``
+    transformava recibo inválido / certificado não-ecoado / posture nula num
+    veredito ``Act`` aceito por ``evaluate_tool``. Fail-closed agora.
     """
 
     _DEFAULT_URL = "http://127.0.0.1:8100"
@@ -341,6 +346,10 @@ class AetherVerdictClient:
             receipt_secret=secret,
             timeout_s=self.timeout,
         )
+        # B-09: `ok=False` (receipt MAC inválido, cert não-ecoado, posture
+        # nula, HTTP != 200, erro de parse) NUNCA vira evidência de efeito.
+        if not result.ok:
+            return None
         return result.raw if isinstance(result.raw, dict) else None
 
 
@@ -352,7 +361,9 @@ class System0Gate:
     """Aplica a política do S0 no modo configurado (off/shadow/enforce)."""
 
     reader: System0Reader = field(default_factory=System0Reader)
-    mode: str = MODE_SHADOW
+    # B-12 (auditoria 2026-11-30): default fail-closed. `shadow` continua
+    # disponível para laboratório, mas precisa ser pedido explicitamente.
+    mode: str = MODE_ENFORCE
     verdict_client: Any = None
     #: ``None`` = derivado do modo (``enforce`` exige veredito).
     require_verdict: bool | None = None
