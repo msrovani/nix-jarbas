@@ -1,4 +1,4 @@
-# Lições aprendidas — auditoria de simbiose (2026-11-30 → 2026-12-01)
+# Lições aprendidas — auditoria de simbiose (2026-11-30 → 2026-12-01) — v1.1
 
 Memória durável da tríade systems/security/minimalismo. Complementa
 `docs/AUDITORIA-SIMBIOSE-2026-11-30.md` (relatório completo, scorecard e PoCs).
@@ -79,3 +79,30 @@ cargo test --offline --workspace --lib
 wsl -d NixOS -- nix-instantiate --parse nix/modules/cortex-nix-ring.nix
 wsl -d NixOS -- nix-instantiate --parse module/aether-service.nix
 ```
+
+## 6. Incremento v1.1 (fechamento pós-commit)
+
+- **Soberania assimétrica ainda é parcial:** `receipt_sig` Ed25519 é assimétrico,
+  mas `receipt_mac` v1 continua emitido/verificado por compatibilidade; o helper
+  root carrega **duas** credenciais (`nix-receipt` + `nix-receipt-pub`). Só
+  remova o segredo HMAC quando todos os consumidores migrarem para v2.
+- **Janela de certificado não se auto-preenche:** a `aether-api` registra
+  `CERT_WINDOW=16` somente quando recebe um POST. Com `cert_digest` rotacionando
+  a cada 250 ms, ler o frame uma vez e demorar para o POST gera
+  `stale_or_unknown_cert`; reler imediatamente antes do POST e/ou repetir uma vez.
+- **OpenJarvis é clone gitignored com remote upstream:** commits locais de
+  auditoria ficam em `main` (`ahead`), mas **nunca** devem ser empurrados para
+  `open-jarvis/OpenJarvis`. Para publicar, é preciso um fork do usuário.
+- **Checklist de metal vive no relatório:** §8.7 de
+  `docs/AUDITORIA-SIMBIOSE-2026-11-30.md` (`release-unwind`, chave `0400`,
+  `build-vm`, `systemctl show ... -p LoadCredential`). É a única pendência
+  restante — depende de host NixOS com systemd.
+
+### Estado registrado (2026-12-01)
+
+| Repo | Commit | Remote |
+|---|---|---|
+| `nix-jarbas` | `f4dd581` | sincronizado |
+| `AETHER` (0.6.8) | `e5a0943` | sincronizado |
+| `neural-sgdb` (1.7.7) | `c54b228` | sincronizado |
+| `OpenJarvis` | `480c52d` | local (`ahead 7`), **não publicado** |
