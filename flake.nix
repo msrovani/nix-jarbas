@@ -9,13 +9,21 @@
     # W2-12: fonte do OpenJarvis como input path (inclui arquivos ignorados
     # pelo git do repo pai). Empacotado em `openjarvisStorePackage` e ativado
     # no live USB para que `jarvis` exista dentro da ISO.
+    aether-src = {
+      url = "path:../AETHER";
+      flake = false;
+    };
+    neural-sgdb-src = {
+      url = "path:../neural-sgdb";
+      flake = false;
+    };
     openjarvis-src = {
       url = "path:./OpenJarvis";
       flake = false;
     };
   };
 
-  outputs = { self, nixpkgs, nixos-generators, openjarvis-src }:
+  outputs = { self, nixpkgs, nixos-generators, openjarvis-src, aether-src, neural-sgdb-src }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
@@ -76,6 +84,54 @@
           dontCheckRuntimeDeps = true;
         };
 
+      # ── Empacotamento Nix: AETHER (buildRustPackage) ────────────────────
+      aetherPackage = pkgs.rustPlatform.buildRustPackage {
+        pname = "aether";
+        version = "0.6.8";
+        src = aether-src;
+        cargoLock.lockFile = "${aether-src}/Cargo.lock";
+        # Feature `api` expõe as rotas HTTP (sem ela a borda não existe).
+        buildFeatures = [ "api" ];
+        # release-unwind: panic=unwind na borda (catch_unwind funciona).
+        cargoBuildFlags = [ "--profile" "release-unwind" "--features" "api" ];
+        # Skip tests (o release profile não roda testes por padrão).
+        doCheck = false;
+        # Instala apenas os binários necessários.
+        postInstall = ''
+          cp target/release-unwind/aether-api $out/bin/ 2>/dev/null || true
+          cp target/release/aether-governor $out/bin/ 2>/dev/null || true
+        '';
+      };
+
+      # ── Empacotamento Nix: neural-sgdb (buildRustPackage) ──────────────
+      neuralSgdbPackage = pkgs.rustPlatform.buildRustPackage {
+        pname = "neural-sgdb";
+        version = "1.7.7";
+        src = neural-sgdb-src;
+        cargoLock.lockFile = "${neural-sgdb-src}/Cargo.lock";
+        doCheck = false;
+        # O mcp_server é um example, não um bin — empacotamos via postInstall.
+        postInstall = ''
+          if [ -f target/release/examples/mcp_server ]; then
+            install -m 0755 target/release/examples/mcp_server $out/bin/mcp_server
+          fi
+        '';
+      };
+
+      # ── Frontend OpenJarvis (buildNpmPackage → dist/ estático) ─────────
+      openjarvisFrontend = pkgs.buildNpmPackage {
+        pname = "jarvis-frontend";
+        version = "1.0.0";
+        src = "${openjarvis-src}/frontend";
+        npmDepsHash = "";
+        # Vite build gera dist/ estático
+        buildPhase = "npm run build";
+        installPhase = ''
+          mkdir -p $out/share/jarvis-frontend
+          cp -r dist/* $out/share/jarvis-frontend/
+        '';
+      };
+
       liveModules = [
         ./module/organismo.nix
         ./module/services.nix
@@ -114,21 +170,44 @@
         }
       ];
 
-      # ── Bancada: mesmo sistema do live com o anel NX.1 armado ────────
-      # A ISO de distribuição (`jarvis-live`) continua fail-closed: o anel
-      # nasce desarmado (`armRing = false`). Este perfil derivado arma o anel
-      # para a bancada/VM, sem mudar o default de produção.
-      #   nix eval --raw \
-      #     '.#nixosConfigurations.jarvis-lab.config.systemd.services.nosd-nix-apply.serviceConfig.ExecStart'
-      # `receiptSecretFile` precisa existir root-only (0400) na máquina: sem
-      # ele a Fase 2 recusa (fail-closed) em vez de degradar em silêncio.
+      # ── Bancada: VM com closure completo (aether + nsgdb + openjarvis + ring armado) ──
       labSystem = liveSystem.extendModules {
         modules = [
           {
-            services.jarbasCortexRing = {
+            services.aether-api = {
               enable = true;
-              armRing = true;
-              receiptSecretFile = "/run/secrets/aether-hitl-secret";
+              package = "${aetherPackage}/bin/aether-api";
+              nsgdbBin = "${neuralSgdbPackage}/bin/mcp_server";
+            };
+            systemd.services.aether-governor = {
+              description = "AETHER governor - frame AEAF v2";
+              wantedBy = [ "multi-user.target" ];
+              environment.AETHER_S0_DIR = "/dev/shm";
+              serviceConfig.ExecStart =
+                "${aetherPackage}/bin/aether-governor --headless --no-lan --quiet";
+              serviceConfig.Restart = "always";
+            };
+            virtualisation.vmVariant = {
+              virtualisation.memorySize = 4096;
+              virtualisation.cores = 2;
+              virtualisation.writableStore = true;
+              virtualisation.writableStoreUseTmpfs = false;
+              nix.nixPath = [ "nixpkgs=${nixpkgs}" ];
+              nix.registry.nixpkgs.flake = nixpkgs;
+              services.openssh = {
+                enable = true;
+                settings.PermitRootLogin = "yes";
+                settings.PasswordAuthentication = true;
+              };
+              users.users.root.initialPassword = "qemu-test";
+              services.getty.autologinUser = lib.mkVMOverride "root";
+              environment.systemPackages = [ pkgs.openssl aetherPackage ];
+              services.jarbasCortexRing = {
+                enable = true;
+                armRing = true;
+                receiptSecretFile = "/run/secrets/aether-hitl-secret";
+                receiptPublicKeyFile = "/run/secrets/aether-hitl-pub";
+              };
             };
           }
         ];

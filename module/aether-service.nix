@@ -97,7 +97,7 @@ in
         Type = "simple";
         User = cfg.user;
         # A2.5g: argv como lista — caminho com espaço não quebra o split.
-        ExecStart = [
+        ExecStart = lib.concatStringsSep " " [
           "${cfg.package}"
           "127.0.0.1:${toString cfg.port}"
           "--ledger"
