@@ -128,34 +128,34 @@
       labSystem = liveSystem.extendModules {
         modules = [
           {
-            services.aether-api = {
-              enable = lib.mkForce true;
-            };
-            systemd.services.aether-governor = {
-              description = "AETHER governor - frame AEAF v2";
-              wantedBy = [ "multi-user.target" ];
-              environment.AETHER_S0_DIR = "/dev/shm";
-              serviceConfig.ExecStart =
-                "/run/aether/aether-governor --headless --no-lan --quiet";
-              serviceConfig.Restart = "always";
-            };
+            services.aether-api.enable = lib.mkForce true;
             virtualisation.vmVariant = {
               virtualisation.memorySize = 4096;
               virtualisation.cores = 2;
-              nix.nixPath = [ "nixpkgs=${nixpkgs}" ];
+              virtualisation.writableStore = true;
+              virtualisation.writableStoreUseTmpfs = false;
+              nix.nixPath = [ "nixpkgs=${nixpkgs}" "nixos=/nix/store/qbr8hmkwvspln5nbs1qch660cfba6a1z-source/nixos" ];
               nix.registry.nixpkgs.flake = nixpkgs;
+              virtualisation.forwardPorts = [
+                { from = "host"; host.port = 2222; guest.port = 22; }
+                { from = "host"; host.port = 15173; guest.port = 5173; }
+                { from = "host"; host.port = 18000; guest.port = 8000; }
+                { from = "host"; host.port = 18100; guest.port = 8100; }
+              ];
               services.openssh = {
                 enable = true;
                 settings.PermitRootLogin = "yes";
                 settings.PasswordAuthentication = true;
               };
               users.users.root.initialPassword = "qemu-test";
+              users.users.root.openssh.authorizedKeys.keys = [ ];
               services.getty.autologinUser = lib.mkVMOverride "root";
-              environment.systemPackages = [ pkgs.openssl ];
+              environment.systemPackages = [ pkgs.openssl pkgs.vim pkgs.htop ];
+              # ---- bootstrap: segredos + binários + dirs ----
               systemd.services.qemu-hitl-bootstrap = {
-                description = "QEMU first-boot: HITL secrets + AETHER binaries";
+                description = "QEMU first-boot: HITL secrets + AETHER + dirs";
                 wantedBy = [ "multi-user.target" ];
-                before = [ "aether-api.service" "nosd-nix-apply.service" "nosd-nix-apply.path" ];
+                before = [ "aether-api.service" "nosd-nix-apply.service" "nosd-nix-apply.path" "jarvis-backend.service" "jarvis-frontend.service" ];
                 serviceConfig.Type = "oneshot";
                 serviceConfig.RemainAfterExit = true;
                 serviceConfig.ExecStart = "${pkgs.writeShellScript "qemu-hitl-bootstrap" ''
@@ -165,7 +165,7 @@
                     if [ -f "$d/hitl_token.txt" ]; then SRC="$d"; break; fi
                   done
                   [ -n "$SRC" ] || { echo "bootstrap: secrets not found"; exit 1; }
-                  mkdir -p /run/secrets /run/aether /var/lib/jarbas/aether
+                  mkdir -p /run/secrets /run/aether /var/lib/jarbas/aether /var/lib/jarbas/aether-sgdb /var/lib/nosd
                   install -m 0400 -o root -g root "$SRC/hitl_token.txt" /run/secrets/aether-hitl-secret
                   install -m 0400 -o root -g root "$SRC/hitl.env" /run/secrets/aether-hitl.env
                   install -m 0400 -o root -g root "$SRC/hitl_ed25519.key" /run/secrets/aether-hitl-key
@@ -173,13 +173,22 @@
                   if [ -f "$SRC/aether-api" ]; then
                     install -m 0755 "$SRC/aether-api" /run/aether/aether-api
                     install -m 0755 "$SRC/aether-governor" /run/aether/aether-governor
-                    echo "bootstrap: AETHER binaries installed"
                   fi
                   echo "bootstrap: done"
                 ''}";
               };
+              # ---- aether-governor + aether-api: User=root, ExecStart string ----
+              systemd.services.aether-governor = {
+                description = "AETHER governor AEAF v2";
+                wantedBy = [ "multi-user.target" ];
+                environment.AETHER_S0_DIR = "/dev/shm";
+                serviceConfig.User = "root";
+                serviceConfig.ExecStart = lib.mkForce "/run/aether/aether-governor --headless --no-lan --quiet";
+                serviceConfig.Restart = lib.mkForce "always";
+              };
               systemd.services.aether-api = {
                 path = [ pkgs.openssl ];
+                serviceConfig.User = lib.mkForce "root";
                 serviceConfig.ExecStart = lib.mkForce
                   "/run/aether/aether-api 127.0.0.1:8100 --ledger /var/lib/jarbas/aether/ledger.jsonl --sgdb mock --sgdb-outbox /var/lib/jarbas/aether/outbox.jsonl";
                 environment = {
@@ -187,6 +196,15 @@
                   AETHER_HITL_SIGNING_KEY = lib.mkForce "/run/secrets/aether-hitl-key";
                 };
               };
+              # ---- jarvis-backend/frontend: User=root, paths válidos ----
+              systemd.services.jarvis-backend.serviceConfig.User = lib.mkVMOverride "root";
+              systemd.services.jarvis-frontend.serviceConfig.User = lib.mkVMOverride "root";
+              systemd.services.jarvis-frontend.serviceConfig.ReadWritePaths = lib.mkVMOverride [ "/var/lib/jarbas" ];
+              systemd.services.jarvis-frontend.environment = lib.mkVMOverride {
+                OPENJARVIS_HOME = "/var/lib/jarbas";
+                OPENJARVIS_FRONTEND_DIR = "/var/lib/jarbas/frontend";
+              };
+              # ---- ring armado ----
               services.jarbasCortexRing = {
                 enable = true;
                 armRing = true;
