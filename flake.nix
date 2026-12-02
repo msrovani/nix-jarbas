@@ -87,12 +87,20 @@
       # Em produção metal: JARBAS_AETHER_BIN + JARBAS_NSGDB_BIN env vars.
 
       # ── Binários AETHER (pré-compilados no WSL, copiados para a store) ──
-      aetherPkg = pkgs.runCommand "aether-bin" { } ''
-        mkdir -p $out/bin
-        cp ${./nix/aether-bin/aether-api} $out/bin/aether-api
-        cp ${./nix/aether-bin/aether-governor} $out/bin/aether-governor
-        chmod +x $out/bin/*
-      '';
+      aetherPkg = pkgs.stdenv.mkDerivation {
+        pname = "aether-bin";
+        version = "0.6.8";
+        src = ./nix/aether-bin;
+        nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+        buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.glibc pkgs.openssl ];
+        dontBuild = true;
+        installPhase = ''
+          mkdir -p $out/bin
+          cp aether-api $out/bin/aether-api
+          cp aether-governor $out/bin/aether-governor
+          chmod +x $out/bin/*
+        '';
+      };
 
       # ── Frontend estático minimal ───────────────────────────────────────
       frontendPkg = pkgs.runCommand "jarvis-frontend-dist" { } ''
@@ -194,6 +202,9 @@
                 aetherPkg
                 frontendPkg
                 frontendServerPkg
+                pkgs.glibc
+                pkgs.stdenv.cc.cc.lib
+                pkgs.openssl
               ];
               virtualisation.forwardPorts = [
                 { from = "host"; host.port = 2222; guest.port = 22; }
@@ -241,6 +252,7 @@
       # W2-12: pacote OpenJarvis na store (usado pelo live USB e disponível
       # para `nix build .#openjarvis`).
       packages.${system} = {
+        aether-bin = aetherPkg;
         openjarvis = openjarvisStorePackage;
 
         # Ensaio de boot em VM (item 7 do plano): unit systemd real, retomada
