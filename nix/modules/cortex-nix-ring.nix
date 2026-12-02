@@ -195,7 +195,45 @@ let
         out.append(text[i])
         i += 1
     flat = "".join(out)
-    lowered = flat.lower()
+
+    # Lambda header detection (Forma A e B)
+    stripped = flat
+    if stripped.lstrip().startswith("{"):
+        depth = 0
+        j = stripped.index("{")
+        k = j
+        while k < len(stripped):
+            if stripped[k] == "{":
+                depth += 1
+            elif stripped[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        if k + 1 < len(stripped) and stripped[k + 1:k + 2] == ":":
+            args_content = stripped[j + 1 : k].strip()
+            for arg in args_content.split(","):
+                arg_s = arg.strip()
+                if not arg_s or arg_s == "...":
+                    continue
+                base = arg_s.split("?")[0].strip()
+                if not base or not base.replace("_", "").replace("'", "").replace("-", "").isalnum():
+                    print(f"lambda header: arg invalido: {arg_s}", file=sys.stderr)
+                    sys.exit(6)
+            stripped = stripped[k + 2 :].lstrip()
+    else:
+        for ident_len in range(1, min(64, len(stripped))):
+            if stripped[ident_len] == ":":
+                candidate = stripped[:ident_len].strip()
+                if candidate and candidate.replace("_", "").replace("-", "").replace("'", "").isalnum():
+                    stripped = stripped[ident_len + 1 :].lstrip()
+                break
+
+    if not stripped.lstrip().startswith("{"):
+        print("staging nao e um attrset de modulo NixOS", file=sys.stderr)
+        sys.exit(6)
+
+    lowered = stripped.lstrip().lower()
 
     deny = (
         "system.activationscripts", "nixos-rebuild", "switch",
@@ -214,7 +252,7 @@ let
         "hardware.firmware", "services.nosd",
         "jarbas.cortexring.models",
     )
-    for line in flat.splitlines():
+    for line in stripped.lstrip().splitlines():
         if "=" not in line:
             continue
         lhs = line.split("=", 1)[0].strip().strip("{}; ").lower()
