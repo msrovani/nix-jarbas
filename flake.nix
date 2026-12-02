@@ -158,8 +158,9 @@
             services.getty.autologinUser = lib.mkVMOverride "root";
             services.aether-api.enable = lib.mkForce true;
             systemd.services.aether-api.serviceConfig.User = lib.mkForce "root";
-            # ── Binários AETHER da store (sem virtiofs) ─────────────────────
             services.aether-api.package = lib.mkForce "${aetherPkg}/bin/aether-api";
+
+            # ── Governor: AEAF v2 frame ────────────────────────────────────
             systemd.services.aether-governor = {
               description = "AETHER governor - frame AEAF v2";
               wantedBy = [ "multi-user.target" ];
@@ -168,7 +169,10 @@
               serviceConfig.ExecStart = lib.mkForce "${aetherPkg}/bin/aether-governor --headless --no-lan --quiet";
               serviceConfig.Restart = "always";
             };
+            # ── AETHER API: HITL receipt v2 ────────────────────────────────
             systemd.services.aether-api = {
+              after = [ "qemu-hitl-bootstrap.service" ];
+              requires = [ "qemu-hitl-bootstrap.service" ];
               path = [ pkgs.openssl ];
               serviceConfig.ExecStart = lib.mkForce "${aetherPkg}/bin/aether-api 127.0.0.1:8100 --ledger /var/lib/jarbas/aether/ledger.jsonl --sgdb mock --sgdb-outbox /var/lib/jarbas/aether/outbox.jsonl";
               environment = {
@@ -184,19 +188,72 @@
               serviceConfig.ExecStart = "${frontendServerPkg}/bin/jarvis-frontend-serve";
               serviceConfig.Restart = "always";
             };
-            
 
-            # ── build-vm-with-bootloader: store autocontida ─────────────────
+            # ── Bootstrap: HITL secrets no sysinit (antes de tudo) ─────────
+            systemd.services.qemu-hitl-bootstrap = {
+              description = "Provisiona segredos HITL efêmeros para o lab QEMU";
+              wantedBy = [ "sysinit.target" ];
+              before = [
+                "aether-api.service"
+                "nosd-nix-apply.path"
+                "nosd-nix-apply.service"
+                "multi-user.target"
+              ];
+              unitConfig.DefaultDependencies = false;
+              serviceConfig.Type = "oneshot";
+              serviceConfig.RemainAfterExit = true;
+              serviceConfig.ExecStart = "${pkgs.writeShellScript "qemu-hitl-bootstrap" ''
+                set -eu
+                SRC=""
+                for d in /tmp/shared /var/lib/nixos-vm /shared /mnt/shared; do
+                  if [ -f "$d/hitl_token.txt" ]; then SRC="$d"; break; fi
+                done
+                [ -n "$SRC" ] || { echo "bootstrap: secrets not found"; exit 1; }
+                mkdir -p /run/secrets /run/aether /var/lib/jarbas/aether /var/lib/jarbas/aether-sgdb /var/lib/nosd
+                install -m 0400 -o root -g root "$SRC/hitl_token.txt" /run/secrets/aether-hitl-secret
+                install -m 0400 -o root -g root "$SRC/hitl.env" /run/secrets/aether-hitl.env
+                install -m 0400 -o root -g root "$SRC/hitl_ed25519.key" /run/secrets/aether-hitl-key
+                install -m 0444 -o root -g root "$SRC/hitl_ed25519.pub" /run/secrets/aether-hitl-pub
+                if [ -f "$SRC/aether-api" ]; then
+                  install -m 0755 "$SRC/aether-api" /run/aether/aether-api
+                  install -m 0755 "$SRC/aether-governor" /run/aether/aether-governor
+                fi
+                # configuration.nix para nixos-rebuild offline no guest
+                if [ ! -f /etc/nixos/configuration.nix ]; then
+                  mkdir -p /etc/nixos
+                  printf '{ config, lib, pkgs, ... }: {\n' > /etc/nixos/configuration.nix
+                  printf '  imports = [ ./cortex-nix-ring.nix ];\n' >> /etc/nixos/configuration.nix
+                  printf '  fileSystems."/" = { device = "/dev/vda1"; fsType = "ext4"; };\n' >> /etc/nixos/configuration.nix
+                  printf '  boot.loader.grub.device = "nodev";\n' >> /etc/nixos/configuration.nix
+                  printf '  boot.loader.grub.efiSupport = true;\n' >> /etc/nixos/configuration.nix
+                  printf '  system.stateVersion = "26.05";\n' >> /etc/nixos/configuration.nix
+                  printf '}\n' >> /etc/nixos/configuration.nix
+                  printf '{ ... }: {\n' > /etc/nixos/cortex-nix-ring.nix
+                  printf '  services.jarbasCortexRing.enable = true;\n' >> /etc/nixos/cortex-nix-ring.nix
+                  printf '  services.jarbasCortexRing.armRing = true;\n' >> /etc/nixos/cortex-nix-ring.nix
+                  printf '  services.jarbasCortexRing.receiptSecretFile = "/run/secrets/aether-hitl-secret";\n' >> /etc/nixos/cortex-nix-ring.nix
+                  printf '  services.jarbasCortexRing.receiptPublicKeyFile = "/run/secrets/aether-hitl-pub";\n' >> /etc/nixos/cortex-nix-ring.nix
+                  printf '}\n' >> /etc/nixos/cortex-nix-ring.nix
+                  echo "bootstrap: configuration.nix created"
+                fi
+                echo "bootstrap: done"
+              ''}";
+            };
+
+            # ── build-vm: store autocontida + overlay persistente + NIX_PATH ─
             virtualisation.vmVariant = {
               virtualisation.useBootLoader = true;
               virtualisation.useNixStoreImage = true;
               virtualisation.diskSize = 6144;
               virtualisation.memorySize = 4096;
               virtualisation.cores = 2;
+              # Overlay persistente sobre /nix/store (grava no qcow2)
               virtualisation.writableStore = true;
               virtualisation.writableStoreUseTmpfs = false;
-              nix.nixPath = [ "nixpkgs=${nixpkgs}" "nixos=${nixpkgs}/nixos" ];
-              nix.registry.nixpkgs.flake = nixpkgs;
+              # NIX_PATH 100% offline + substituters off
+              nix.nixPath = lib.mkForce [ "nixpkgs=${nixpkgs}" "nixos-config=/etc/nixos/configuration.nix" ];
+              nix.registry.nixpkgs.flake = lib.mkForce nixpkgs;
+              nix.settings.substituters = lib.mkForce [ ];
               virtualisation.additionalPaths = [
                 nixpkgs
                 aetherPkg
@@ -205,6 +262,7 @@
                 pkgs.glibc
                 pkgs.stdenv.cc.cc.lib
                 pkgs.openssl
+                pkgs.python3
               ];
               virtualisation.forwardPorts = [
                 { from = "host"; host.port = 2222; guest.port = 22; }
@@ -218,7 +276,6 @@
                 settings.PasswordAuthentication = true;
               };
               users.users.root.initialPassword = "qemu-test";
-              
               environment.systemPackages = [ pkgs.openssl aetherPkg ];
               # ── Ring armado ────────────────────────────────────────────────
               services.jarbasCortexRing = {
@@ -226,6 +283,27 @@
                 armRing = true;
                 receiptSecretFile = "/run/secrets/aether-hitl-secret";
                 receiptPublicKeyFile = "/run/secrets/aether-hitl-pub";
+              };
+              # ── Overlay persistente sobre /nix/store ──────────────────────
+              systemd.services.nix-store-overlay = {
+                description = "Overlay persistente sobre /nix/store";
+                wantedBy = [ "local-fs.target" ];
+                before = [ "nix-daemon.service" "nosd-nix-apply.service" "aether-api.service" ];
+                after = [ "local-fs.target" ];
+                serviceConfig.Type = "oneshot";
+                serviceConfig.RemainAfterExit = true;
+                serviceConfig.ExecStart = "${pkgs.writeShellScript "nix-store-overlay" ''
+                  set -eu
+                  mkdir -p /var/lib/nix-store-overlay/upper /var/lib/nix-store-overlay/work
+                  if ! findmnt -n -o FSTYPE /nix/store | grep -qx overlay; then
+                    mount -t overlay overlay \
+                      -o lowerdir=/nix/store,upperdir=/var/lib/nix-store-overlay/upper,workdir=/var/lib/nix-store-overlay/work \
+                      /nix/store
+                    echo "nix-store-overlay: mounted"
+                  else
+                    echo "nix-store-overlay: already mounted"
+                  fi
+                ''}";
               };
             };
           }
