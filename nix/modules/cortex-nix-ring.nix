@@ -683,6 +683,17 @@ in
         sobre o canônico `aether.receipt/2` antes do `switch`.
       '';
     };
+
+    nixPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        NIX_PATH explícito injetado no environment de `nosd-nix-apply` e
+        `nosd-nix-rollback`. Unidades systemd rodam com ambiente limpo —
+        `nix.nixPath` não é herdado. Ex.: "nixpkgs=/nix/store/…:nixos-config=/etc/nixos/configuration.nix".
+        `null` (default) mantém o live ISO puro, sem injetar nada.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -765,7 +776,14 @@ in
             NOSD_NIX_TWO_PHASE = "1";
           } // lib.optionalAttrs requireReceiptMac {
             NOSD_NIX_REQUIRE_RECEIPT_MAC = "1";
+          } // lib.optionalAttrs (cfg.nixPath != null) {
+            NIX_PATH = cfg.nixPath;
           };
+          # O `nixos-rebuild switch` da Fase 2 ativa novas units systemd; sem
+          # estas flags o switch tentaria reiniciar/interrumpir o próprio
+          # helper oneshot no meio da troca de geração.
+          restartIfChanged = false;
+          stopIfChanged = false;
           # Um oneshot que sai 0 sem processar (lock) fazia a path unit
           # re-disparar em loop até start-limit; o flock agora espera e o
           # rate limit de start não derruba a unit numa rajada legítima.
@@ -802,7 +820,11 @@ in
             NOSD_NIX_RING = "1";
           } // lib.optionalAttrs requireReceiptMac {
             NOSD_NIX_REQUIRE_RECEIPT_MAC = "1";
+          } // lib.optionalAttrs (cfg.nixPath != null) {
+            NIX_PATH = cfg.nixPath;
           };
+          restartIfChanged = false;
+          stopIfChanged = false;
           serviceConfig = {
             Type = "oneshot";
             ExecStart = "${rollbackScript}";

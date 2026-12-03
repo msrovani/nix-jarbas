@@ -121,126 +121,26 @@
         ./module/cortex-nix-ring.nix
         ./module/firstboot.nix
         ./module/live-usb.nix
-        {
-          services.jarbas-openjarvis.enable = true;
-          # W2-12 concluído: o live USB usa o pacote da store, não o venv do
-          # WSL. O deploy via `nixos-rebuild` na bancada mantém o venv uv.
-          services.jarbas-openjarvis.useStorePackage = true;
-          services.jarbas-openjarvis.storePackage = "${openjarvisStorePackage}";
-          # Firstboot/persistência: detecta 1ª execução, HW, Wi-Fi e gate OpenJarvis.
-          services.jarbasFirstboot.enable = true;
-          services.jarbasFirstboot.mode = "live";
-          services.jarbasFirstboot.openjarvisHome = "/var/lib/jarbas";
-          services.jarbasFirstboot.seedConfig = ./module/cortex/config.toml;
-          services.jarbasFirstboot.seedSoul = ./module/cortex/SOUL.md;
-          # A ISO não contém os binários de AETHER/neural-sgdb (outros repos).
-          # Backends caem para o padrão local; o roteamento heurístico segue.
-          services.aether-api.enable = false;
-          # Na ISO o usuário é `jarbas` (não existe `nixos`).
-          services.jarbas-openjarvis.user = "jarbas";
-          # Remove os backends nsgdb do backend da ISO: o binário do
-          # neural-sgdb não faz parte desta mídia.
-          systemd.services.jarvis-backend.environment = lib.mkForce {
-            OPENJARVIS_HOME = "/var/lib/jarbas";
-            OLLAMA_HOST = "http://127.0.0.1:11434";
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-              pkgs.stdenv.cc.cc.lib
-              pkgs.zlib
-            ];
-          };
-        }
+        # Arg extra para module/live-inline.nix (host eval). No guest, o
+        # /etc/nixos/configuration.nix fornece o mesmo arg com o outPath
+        # baked (o fetchGit de /mnt/c não existe dentro da VM).
+        { _module.args.openjarvisStorePackage = openjarvisStorePackage; }
+        # Bloco inline extraído para arquivo: o guest reconstrói a config
+        # importando os mesmos módulos da store (Fase 2 do anel NX.1).
+        ./module/live-inline.nix
       ];
 
       # ── Bancada: VM com AETHER via shared dir (approach validado no smoke) ──
+      # Config extraída para arquivos reutilizáveis: o guest re-avalia a
+      # MESMA config em `nixos-rebuild switch` offline via
+      # /etc/nixos/configuration.nix (gerado pelo bootstrap em
+      # module/lab-common.nix). Hardware de VM (useBootLoader, diskSize,
+      # forwards, additionalPaths) fica aqui — só existe no contexto VM.
       labSystem = liveSystem.extendModules {
         modules = [
+          ./module/lab-common.nix
+          ./module/lab-services.nix
           {
-            services.getty.autologinUser = lib.mkVMOverride "root";
-            services.aether-api.enable = lib.mkForce true;
-            systemd.services.aether-api.serviceConfig.User = lib.mkForce "root";
-            services.aether-api.package = lib.mkForce "${aetherPkg}/bin/aether-api";
-
-            # ── Governor: AEAF v2 frame ────────────────────────────────────
-            systemd.services.aether-governor = {
-              description = "AETHER governor - frame AEAF v2";
-              wantedBy = [ "multi-user.target" ];
-              environment.AETHER_S0_DIR = "/dev/shm";
-              serviceConfig.User = "root";
-              serviceConfig.ExecStart = lib.mkForce "${aetherPkg}/bin/aether-governor --headless --no-lan --quiet";
-              serviceConfig.Restart = "always";
-            };
-            # ── AETHER API: HITL receipt v2 ────────────────────────────────
-            systemd.services.aether-api = {
-              after = [ "qemu-hitl-bootstrap.service" ];
-              requires = [ "qemu-hitl-bootstrap.service" ];
-              path = [ pkgs.openssl ];
-              serviceConfig.ExecStart = lib.mkForce "${aetherPkg}/bin/aether-api 127.0.0.1:8100 --ledger /var/lib/jarbas/aether/ledger.jsonl --sgdb mock --sgdb-outbox /var/lib/jarbas/aether/outbox.jsonl";
-              environment = {
-                AETHER_HITL_TOKEN = lib.mkForce "dev-hitl-255";
-                AETHER_HITL_SIGNING_KEY = lib.mkForce "/run/secrets/aether-hitl-key";
-              };
-            };
-            # ── Frontend: servidor estático da store ────────────────────────
-            systemd.services.jarvis-frontend-serve = {
-              description = "OpenJarvis frontend (static, port 5173)";
-              wantedBy = [ "multi-user.target" ];
-              serviceConfig.User = "root";
-              serviceConfig.ExecStart = "${frontendServerPkg}/bin/jarvis-frontend-serve";
-              serviceConfig.Restart = "always";
-            };
-
-            # ── Bootstrap: HITL secrets no sysinit (antes de tudo) ─────────
-            systemd.services.qemu-hitl-bootstrap = {
-              description = "Provisiona segredos HITL efêmeros para o lab QEMU";
-              wantedBy = [ "sysinit.target" ];
-              before = [
-                "aether-api.service"
-                "nosd-nix-apply.path"
-                "nosd-nix-apply.service"
-                "multi-user.target"
-              ];
-              unitConfig.DefaultDependencies = false;
-              serviceConfig.Type = "oneshot";
-              serviceConfig.RemainAfterExit = true;
-              serviceConfig.ExecStart = "${pkgs.writeShellScript "qemu-hitl-bootstrap" ''
-                set -eu
-                SRC=""
-                for d in /tmp/shared /var/lib/nixos-vm /shared /mnt/shared; do
-                  if [ -f "$d/hitl_token.txt" ]; then SRC="$d"; break; fi
-                done
-                [ -n "$SRC" ] || { echo "bootstrap: secrets not found"; exit 1; }
-                mkdir -p /run/secrets /run/aether /var/lib/jarbas/aether /var/lib/jarbas/aether-sgdb /var/lib/nosd
-                install -m 0400 -o root -g root "$SRC/hitl_token.txt" /run/secrets/aether-hitl-secret
-                install -m 0400 -o root -g root "$SRC/hitl.env" /run/secrets/aether-hitl.env
-                install -m 0400 -o root -g root "$SRC/hitl_ed25519.key" /run/secrets/aether-hitl-key
-                install -m 0444 -o root -g root "$SRC/hitl_ed25519.pub" /run/secrets/aether-hitl-pub
-                if [ -f "$SRC/aether-api" ]; then
-                  install -m 0755 "$SRC/aether-api" /run/aether/aether-api
-                  install -m 0755 "$SRC/aether-governor" /run/aether/aether-governor
-                fi
-                # configuration.nix para nixos-rebuild offline no guest
-                if [ ! -f /etc/nixos/configuration.nix ]; then
-                  mkdir -p /etc/nixos
-                  printf '{ config, lib, pkgs, ... }: {\n' > /etc/nixos/configuration.nix
-                  printf '  imports = [ ./cortex-nix-ring.nix ];\n' >> /etc/nixos/configuration.nix
-                  printf '  fileSystems."/" = { device = "/dev/vda1"; fsType = "ext4"; };\n' >> /etc/nixos/configuration.nix
-                  printf '  boot.loader.grub.device = "nodev";\n' >> /etc/nixos/configuration.nix
-                  printf '  boot.loader.grub.efiSupport = true;\n' >> /etc/nixos/configuration.nix
-                  printf '  system.stateVersion = "26.05";\n' >> /etc/nixos/configuration.nix
-                  printf '}\n' >> /etc/nixos/configuration.nix
-                  printf '{ ... }: {\n' > /etc/nixos/cortex-nix-ring.nix
-                  printf '  services.jarbasCortexRing.enable = true;\n' >> /etc/nixos/cortex-nix-ring.nix
-                  printf '  services.jarbasCortexRing.armRing = true;\n' >> /etc/nixos/cortex-nix-ring.nix
-                  printf '  services.jarbasCortexRing.receiptSecretFile = "/run/secrets/aether-hitl-secret";\n' >> /etc/nixos/cortex-nix-ring.nix
-                  printf '  services.jarbasCortexRing.receiptPublicKeyFile = "/run/secrets/aether-hitl-pub";\n' >> /etc/nixos/cortex-nix-ring.nix
-                  printf '}\n' >> /etc/nixos/cortex-nix-ring.nix
-                  echo "bootstrap: configuration.nix created"
-                fi
-                echo "bootstrap: done"
-              ''}";
-            };
-
-            # ── build-vm: store autocontida + overlay persistente + NIX_PATH ─
             virtualisation.vmVariant = {
               virtualisation.useBootLoader = true;
               virtualisation.useNixStoreImage = true;
@@ -250,19 +150,22 @@
               # Overlay persistente sobre /nix/store (grava no qcow2)
               virtualisation.writableStore = true;
               virtualisation.writableStoreUseTmpfs = false;
-              # NIX_PATH 100% offline + substituters off
-              nix.nixPath = lib.mkForce [ "nixpkgs=${nixpkgs}" "nixos-config=/etc/nixos/configuration.nix" ];
-              nix.registry.nixpkgs.flake = lib.mkForce nixpkgs;
-              nix.settings.substituters = lib.mkForce [ ];
+              # Fonte JARBAS na store: o guest importa os módulos de
+              # /etc/nixos/configuration.nix direto da store (offline).
               virtualisation.additionalPaths = [
+                ./.
                 nixpkgs
                 aetherPkg
                 frontendPkg
                 frontendServerPkg
+                openjarvisStorePackage
                 pkgs.glibc
                 pkgs.stdenv.cc.cc.lib
                 pkgs.openssl
                 pkgs.python3
+                # Fragmento permitido pelo allowlist do anel (Fase 2):
+                # pre-built na store para o rebuild offline do guest.
+                pkgs.hello
               ];
               virtualisation.forwardPorts = [
                 { from = "host"; host.port = 2222; guest.port = 22; }
@@ -270,41 +173,6 @@
                 { from = "host"; host.port = 18000; guest.port = 8000; }
                 { from = "host"; host.port = 18100; guest.port = 8100; }
               ];
-              services.openssh = {
-                enable = true;
-                settings.PermitRootLogin = "yes";
-                settings.PasswordAuthentication = true;
-              };
-              users.users.root.initialPassword = "qemu-test";
-              environment.systemPackages = [ pkgs.openssl aetherPkg ];
-              # ── Ring armado ────────────────────────────────────────────────
-              services.jarbasCortexRing = {
-                enable = true;
-                armRing = true;
-                receiptSecretFile = "/run/secrets/aether-hitl-secret";
-                receiptPublicKeyFile = "/run/secrets/aether-hitl-pub";
-              };
-              # ── Overlay persistente sobre /nix/store ──────────────────────
-              systemd.services.nix-store-overlay = {
-                description = "Overlay persistente sobre /nix/store";
-                wantedBy = [ "local-fs.target" ];
-                before = [ "nix-daemon.service" "nosd-nix-apply.service" "aether-api.service" ];
-                after = [ "local-fs.target" ];
-                serviceConfig.Type = "oneshot";
-                serviceConfig.RemainAfterExit = true;
-                serviceConfig.ExecStart = "${pkgs.writeShellScript "nix-store-overlay" ''
-                  set -eu
-                  mkdir -p /var/lib/nix-store-overlay/upper /var/lib/nix-store-overlay/work
-                  if ! findmnt -n -o FSTYPE /nix/store | grep -qx overlay; then
-                    mount -t overlay overlay \
-                      -o lowerdir=/nix/store,upperdir=/var/lib/nix-store-overlay/upper,workdir=/var/lib/nix-store-overlay/work \
-                      /nix/store
-                    echo "nix-store-overlay: mounted"
-                  else
-                    echo "nix-store-overlay: already mounted"
-                  fi
-                ''}";
-              };
             };
           }
         ];
